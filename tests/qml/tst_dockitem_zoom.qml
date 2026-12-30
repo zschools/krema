@@ -95,11 +95,6 @@ Item {
             row.mouseX = row.itemAt(2).itemCenterX
             compare(row.zoomAmount, 0.0)
             compare(row.itemAt(2).zoomScale, 1.0)
-            // ...nor does "inside" with the -1 sentinel position.
-            row.mouseX = -1
-            row.mouseInside = true
-            compare(row.zoomAmount, 0.0)
-            compare(row.itemAt(2).zoomScale, 1.0)
         }
 
         function test_peakAtHoveredItemEqualsMaxZoom() {
@@ -134,6 +129,7 @@ Item {
         }
 
         function test_zoomFollowsPointerContinuously() {
+            DockSettings.zoomAnimationPreset = 1 // Natural glides instead
             let row = makeRow(5)
             let item = row.itemAt(2)
             verify(item.itemCenterX - 120 >= 0, "sweep must stay at non-negative panel x (-1 means outside)")
@@ -160,7 +156,30 @@ Item {
             fuzzyCompare(item.zoomScale - 1.0, (DockSettings.maxZoomFactor - 1.0) / Math.E, 1e-9)
         }
 
-        function test_noEffectBeyondRange() {
+        function test_zoomSpreadChangesReachLive_data() {
+        return [
+            { tag: "parabolic", style: 0 },
+            { tag: "in place", style: 1 },
+        ]
+    }
+
+    // Changing the spread under a resting pointer widens the curve at once and
+    // keeps the hovered icon at full zoom.
+    function test_zoomSpreadChangesReachLive(data) {
+        DockSettings.zoomStyle = data.style
+        let row = makeRow(7)
+        hover(row, row.itemAt(3).itemCenterX)
+        let pitch = DockSettings.iconSize + DockSettings.iconSpacing
+        for (const factor of [0.6, 1.2, 2.4]) {
+            DockSettings.zoomSpreadFactor = factor
+            let d = pitch / (DockSettings.iconSize * factor)
+            tryCompare(row.itemAt(3), "currentScale", DockSettings.maxZoomFactor)
+            tryVerify(() => Math.abs(row.itemAt(4).currentScale
+                                     - (1 + (DockSettings.maxZoomFactor - 1) * Math.exp(-d * d))) < 1e-9)
+        }
+    }
+
+    function test_noEffectBeyondRange() {
             let row = makeRow(8)
             hover(row, row.itemAt(0).itemCenterX)
             let far = row.itemAt(7)
@@ -239,7 +258,6 @@ Item {
             // Pointer leaves the panel: every item returns to exactly 1.0 and rest position.
             spy.clear()
             row.mouseInside = false
-            row.mouseX = -1
             for (let i = 0; i < row.count; i++) {
                 tryCompare(row.itemAt(i), "zoomScale", 1.0)
                 tryCompare(row.itemAt(i), "currentScale", 1.0)
@@ -276,7 +294,6 @@ Item {
 
             spy.clear()
             row.mouseInside = false
-            row.mouseX = -1
             compare(row.zoomAmount, 0.0)
             for (let i = 0; i < row.count; i++) {
                 compare(row.itemAt(i).zoomScale, 1.0)
@@ -317,7 +334,6 @@ Item {
 
             let outMs = row.profile.effectiveZoomOutDuration
             row.mouseInside = false
-            row.mouseX = -1
             if (outMs === 0)
                 compare(item.currentScale, 1.0, "Plasma Instant must return to rest synchronously")
             probe.start(outMs)
@@ -341,12 +357,12 @@ Item {
 
         function test_presetsResolveTimingAndEasing_data() {
             return [
-                { tag: "natural", preset: 0, inMs: 180, inEasing: 3, outMs: 240, outEasing: 3 },
+                { tag: "natural", preset: 0, inMs: 180, inEasing: 3, outMs: 240, outEasing: 3, glideMs: 70 },
                 { tag: "quick", preset: 1, inMs: 100, inEasing: 2, outMs: 100, outEasing: 2 },
                 { tag: "relaxed", preset: 2, inMs: 300, inEasing: 4, outMs: 400, outEasing: 4 },
                 { tag: "instant", preset: 3, inMs: 0, outMs: 0 },
-                { tag: "custom", preset: 4, inMs: 520, inEasing: 1, outMs: 760, outEasing: 0 },
-                { tag: "out-of-range", preset: 7, inMs: 180, inEasing: 3, outMs: 240, outEasing: 3 },
+                { tag: "custom", preset: 4, inMs: 520, inEasing: 1, outMs: 760, outEasing: 0, glideMs: 120 },
+                { tag: "out-of-range", preset: 7, inMs: 180, inEasing: 3, outMs: 240, outEasing: 3, glideMs: 70 },
             ]
         }
 
@@ -359,6 +375,7 @@ Item {
             DockSettings.zoomInEasing = 1
             DockSettings.zoomOutDuration = 760
             DockSettings.zoomOutEasing = 0
+            DockSettings.zoomFollowDelay = 120
             DockSettings.zoomAnimationPreset = data.preset
             let profile = createTemporaryObject(profileComponent, tc)
             verify(profile)
@@ -374,6 +391,7 @@ Item {
             }
             compare(profile.effectiveZoomInDuration, scaled(data.inMs))
             compare(profile.effectiveZoomOutDuration, scaled(data.outMs))
+            compare(profile.effectiveGlideDuration, scaled(data.glideMs ?? 0), "only Natural and Custom glide")
             compare(profile.animated, scaled(data.inMs) > 0 || scaled(data.outMs) > 0)
 
             if (data.preset >= 0 && data.preset < profile.customPreset) {
@@ -430,7 +448,6 @@ Item {
                 fuzzyCompare(s.amount, ease(2, s.progress), 1e-6, "Quick zoomAmount at progress " + s.progress)
 
             row.mouseInside = false
-            row.mouseX = -1
             tryVerify(() => row.zoomAmount === 0.0)
             DockSettings.zoomAnimationPreset = 0
             compare(row.profile.zoomInEasingType, Easing.InOutCubic)
@@ -471,7 +488,6 @@ Item {
             spy.clear()
             let outMs = row.profile.effectiveZoomOutDuration
             row.mouseInside = false
-            row.mouseX = -1
             if (outMs > 0) {
                 verify(row.zoomAmount > 0.0, "zoom-out snapped instead of animating")
                 // Exact rest, not tryCompare: its 1e-5 tolerance passes on the
@@ -489,8 +505,10 @@ Item {
         }
 
         // InPlace no longer animates per icon: once zoomed in, moving along the
-        // dock moves the magnification with the pointer in the same turn.
+        // dock moves the magnification with the pointer in the same turn (every
+        // preset but Natural, whose glide tst_dock_main.qml covers).
         function test_inPlaceTracksPointerWithoutLag() {
+            DockSettings.zoomAnimationPreset = 1
             DockSettings.zoomStyle = 1
             let row = makeRow(5)
             hover(row, row.itemAt(1).itemCenterX)

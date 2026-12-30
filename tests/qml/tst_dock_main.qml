@@ -9,6 +9,7 @@ import QtTest
 import org.kde.kirigami as Kirigami
 import com.bhyoo.krema 1.0
 import "TestUtils.js" as T
+import "../../src/qml/externaldrop.js" as ExternalDrop
 
 // TestCase is an invisible Item: visual fixtures live under `stage`, a visible
 // sibling, so effective visibility, layout and pointer delivery are real.
@@ -42,7 +43,285 @@ Item {
 
         function addTasks(names, extra) {
             for (let n of names)
-                DockModel.tasksModel.addTask(Object.assign({ display: n, AppId: n.toLowerCase(), IsWindow: true }, extra || {}))
+                DockModel.tasksModel.addTask(Object.assign({ display: n, AppId: n.toLowerCase(), IsWindow: true,
+                                                   WinIdList: extra?.IsWindow === false ? [] : ["w-" + n] }, extra))
+        }
+
+        function test_windowCountsStayApartWhileZooming_data() {
+            return [
+                { tag: "full-dock", count: 26, style: 0, zoom: 2, makesRoom: false },
+                { tag: "room-to-grow", count: 10, style: 0, zoom: 2, makesRoom: true },
+                { tag: "in-place", count: 10, style: 1, zoom: 2, makesRoom: false },
+                { tag: "8x", count: 10, style: 0, zoom: 8, makesRoom: false },
+                { tag: "8x-full-dock", count: 26, style: 0, zoom: 8, makesRoom: false },
+                { tag: "8x-in-place", count: 10, style: 1, zoom: 8, makesRoom: false },
+            ]
+        }
+
+        // A dock that already fills the output cannot make room for magnified
+        // icons; their window counts must not cover each other.
+        function test_windowCountsStayApartWhileZooming(data) {
+            DockSettings.iconSize = 24
+            DockSettings.iconSpacing = 0
+            DockSettings.maxZoomFactor = data.zoom
+            DockSettings.zoomStyle = data.style
+            Decorations.windows.style = Decoration.Number
+            DockSettings.previewEnabled = false
+            root.width = 640
+            for (let i = 0; i < data.count; ++i)
+                DockModel.tasksModel.addTask({ display: "App" + i, AppId: "app" + i, IsWindow: true, ChildCount: 12 })
+            let dock = makeDock(data.count)
+            let all = items(dock)
+            let middle = Math.floor(data.count / 2)
+            hoverItem(all[middle])
+            tryVerify(() => all[middle].currentScale > data.zoom * 0.95, 3000, "icon not magnified")
+            let pills = all.map(item => T.findFirst(item, o => o.rimOverlap !== undefined))
+            for (let i = 0; i + 1 < pills.length; ++i) {
+                let a = pills[i].mapToItem(dock, 0, 0, pills[i].width, pills[i].height)
+                let b = pills[i + 1].mapToItem(dock, 0, 0, pills[i + 1].width, pills[i + 1].height)
+                verify(a.x + a.width <= b.x + 0.01, "counts " + i + " and " + (i + 1) + " overlap by " + (a.x + a.width - b.x))
+            }
+            // With room to grow, indicators must not follow the zoom.
+            compare(all[0].parent.parent._zoomMakesRoom, data.makesRoom)
+        }
+
+        Component {
+            id: spyComponent
+            SignalSpy {}
+        }
+
+        function test_zoomOnlyMovesDecorations_data() {
+            const looks = {
+                default: ["", "", "", ""],
+                numbers: ["style=number", "background=pill", "style=number;slot=top-left", "slot=bottom-left"],
+                large: ["style=number;size=1.2", "background=pill;size=1.25", "size=1.6", "size=1.2"],
+                crowded: ["slot=right;size=1.6;background=pill", "slot=right;size=1.6", "style=number;slot=left;size=1.6", "slot=right;size=1.6"],
+            }
+            const rows = []
+            for (const zoomStyle of [0, 1])
+                for (const icon of zoomStyle ? [24] : [24, 48])
+                    for (const look in looks)
+                        for (const zoom of look === "crowded" ? [2.5, 8] : [2.5])
+                            rows.push({ tag: [zoomStyle ? "in-place" : "parabolic", icon, look, zoom + "x"].join("-"), zoomStyle: zoomStyle, icon: icon, zoom: zoom, look: looks[look] })
+            return rows
+        }
+
+        // The arrangement of the decorations is solved for a change of what
+        // there is to show or how, never for a frame of the zoom.
+        function test_zoomOnlyMovesDecorations(data) {
+            Object.assign(DockSettings, { iconSize: data.icon, iconSpacing: 4, maxZoomFactor: data.zoom, zoomStyle: data.zoomStyle, previewEnabled: false })
+            const kinds = [Decoration.Windows, Decoration.Badge, Decoration.Progress, Decoration.Audio]
+            kinds.forEach((kind, i) => Decorations.at(kind).spec = data.look[i])
+            const count = data.icon === 24 ? 27 : 13
+            for (let i = 0; i < count; ++i) {
+                const url = "applications:app" + i + ".desktop"
+                DockModel.tasksModel.addTask({ display: "App" + i, AppId: "app" + i, LauncherUrl: url, LauncherUrlWithoutIcon: url,
+                    IsWindow: true, IsActive: true, ChildCount: 12, WinIdList: ["w-" + i] })
+                LauncherEntryTracker.setEntry(url, { count: 23, countVisible: true, progress: 60, progressVisible: true })
+                DockModel.media.setIndicator(i, 1)
+            }
+            const dock = makeDock(count)
+            const all = items(dock)
+            const layers = all.map(item => T.findFirst(item, o => o.decorationRect !== undefined))
+            for (const kind of kinds) tryVerify(() => layers.every(layer => layer.decorationRect(kind) !== null), 3000, "decoration " + kind)
+            const panel = layers[0]._row?.parent ?? all[0].parent.parent
+            verify(!panel._zoomMakesRoom, "the dock is not nearly full")
+            wait(300)
+            const styles = () => JSON.stringify(layers.map(layer => layer._arrangement.places.map(place => place?.simple)))
+            const before = styles()
+            const spies = layers.map(layer => createTemporaryObject(spyComponent, stage, { target: layer, signalName: "_arrangementChanged" }))
+
+            let largest = 1
+            let smallestPitch = Infinity
+            const start = all[0].mapToItem(stage, all[0].width / 2, all[0].height / 2)
+            const end = all[count - 1].mapToItem(stage, all[count - 1].width / 2, all[count - 1].height / 2)
+            for (let step = 0; step <= 60; ++step) {
+                mouseMove(stage, start.x + (end.x - start.x) * step / 60, start.y)
+                wait(8)
+                largest = Math.max(largest, ...all.map(item => item.currentScale))
+                smallestPitch = Math.min(smallestPitch, ...all.map(item => item.indicatorPitch))
+                compare(styles(), before)
+            }
+            mouseMove(stage, -1, -1)
+            tryVerify(() => all.every(item => item.currentScale === 1))
+            compare(styles(), before)
+            verify(largest > 2, "zoomed to " + largest)
+            verify(smallestPitch < data.icon + 3, "the indicators never followed the zoom")
+            compare(spies.reduce((sum, spy) => sum + spy.count, 0), 0, "arrangements during the sweep")
+        }
+
+        function test_dotsStayApartWhileZooming_data() {
+            const rows = []
+            for (const zoomStyle of [0, 1])
+                for (const spec of ["", "size=1.6", "size=1.6;background=pill"])
+                    for (const spacing of [0, 4])
+                        rows.push({ tag: (zoomStyle ? "in-place" : "parabolic") + "-" + spacing + "-" + spec, zoomStyle: zoomStyle, spacing: spacing, spec: spec })
+            return rows
+        }
+        function test_dotsStayApartWhileZooming(data) {
+            Object.assign(DockSettings, { iconSize: 24, iconSpacing: data.spacing, maxZoomFactor: 2.0, zoomStyle: data.zoomStyle, previewEnabled: false })
+            Decorations.windows.spec = data.spec
+            root.width = 640
+            const count = data.spacing ? 21 : 25
+            for (let i = 0; i < count; ++i)
+                DockModel.tasksModel.addTask({ display: "App" + i, AppId: "app" + i, IsWindow: true, IsActive: true, ChildCount: 12 })
+            const dock = makeDock(count)
+            const all = items(dock)
+            const middle = Math.floor(count / 2)
+            hoverItem(all[middle])
+            tryVerify(() => all[middle].currentScale > 1.95, 3000, "icon not magnified")
+            const layers = all.map(item => T.findFirst(item, o => o.decorationRect !== undefined))
+            const rects = layers.map(layer => {
+                const r = layer.decorationRect(Decoration.Windows)
+                return layer.mapToItem(dock, r.x, r.y, r.width, r.height)
+            })
+            for (let i = 0; i + 1 < rects.length; ++i)
+                verify(rects[i].x + rects[i].width <= rects[i + 1].x + 0.01, "dots " + i + " and " + (i + 1) + " overlap by " + (rects[i].x + rects[i].width - rects[i + 1].x))
+        }
+
+        function test_externalDrop_prefers_local_text_uri_over_portal_transfer_url() {
+            let drop = {
+                hasUrls: true,
+                urls: ["http://i_portal_transfer_failure"],
+                getDataAsString: function(format) {
+                    compare(format, "text/uri-list")
+                    return "file:///tmp/registered.desktop\n"
+                },
+            }
+            let urls = ExternalDrop.normalizedUrls(drop)
+            compare(urls.length, 1)
+            compare(String(urls[0]), "file:///tmp/registered.desktop")
+        }
+
+        function test_externalDrop_prefers_plain_text_when_portal_corrupts_uri_list() {
+            let drop = {
+                hasUrls: true,
+                urls: ["http://i_portal_transfer_failure"],
+                text: "file:///tmp/registered.desktop\n",
+                getDataAsString: function(format) { return "i_portal_transfer_failure" },
+            }
+            compare(String(ExternalDrop.normalizedUrls(drop)[0]), "file:///tmp/registered.desktop")
+        }
+
+        function test_externalDrop_recognizes_other_portal_token_shapes() {
+            let drop = {
+                hasUrls: true,
+                urls: ["http://bdv6bbzxlr4c_d1ku1rowq"],
+                text: "file:///tmp/registered.desktop",
+            }
+            compare(String(ExternalDrop.normalizedUrls(drop)[0]), "file:///tmp/registered.desktop")
+        }
+
+        function test_externalDrop_keeps_remote_mime_with_unrelated_local_text_without_native_urls() {
+            let drop = {
+                hasUrls: false,
+                getDataAsString: function(format) { return "https://example.org/document" },
+                text: "file:///tmp/unrelated.txt",
+            }
+            compare(ExternalDrop.normalizedUrls(drop), ["https://example.org/document"])
+        }
+
+        function test_externalDrop_keeps_native_local_urls() {
+            let drop = {
+                hasUrls: true,
+                urls: ["file:///tmp/native.txt"],
+                text: "file:///tmp/text.txt",
+            }
+            compare(ExternalDrop.normalizedUrls(drop), ["file:///tmp/native.txt"])
+        }
+
+        function test_externalDrop_keeps_remote_urls() {
+            let drop = { hasUrls: true, urls: ["https://example.org/document"], text: "A document" }
+            compare(ExternalDrop.normalizedUrls(drop), ["https://example.org/document"])
+        }
+
+        function test_externalDrop_keeps_remote_url_with_unrelated_local_text() {
+            let drop = {
+                hasUrls: true,
+                urls: ["https://example.org/document"],
+                text: "file:///tmp/unrelated.txt",
+            }
+            compare(ExternalDrop.normalizedUrls(drop), ["https://example.org/document"])
+        }
+
+        function test_externalDrop_parses_uri_list_without_native_urls() {
+            let drop = {
+                hasUrls: false,
+                getDataAsString: function(format) {
+                    return "# comment\r\nfile:///tmp/a.txt\r\n\r\nfile:///tmp/b.txt\ninvalid"
+                },
+            }
+            let urls = ExternalDrop.normalizedUrls(drop)
+            compare(urls.map(String), ["file:///tmp/a.txt", "file:///tmp/b.txt"])
+        }
+
+        function test_dropDecision_data() {
+const files = { copy: true, move: true, files: true, modifiers: 0, urls: 1, launcher: false }
+            const dock = { settled: true, target: "trash", highlighted: true }
+            const row = (tag, offer, state, expected) => ({
+                tag: tag, offer: Object.assign({}, files, offer), dock: Object.assign({}, dock, state), expected: expected })
+            return [
+                row("files on Trash", {}, {}, "trash"),
+                row("a .desktop file on Trash", { launcher: true }, {}, "trash"),
+row("Move only, Trash", { copy: false }, {}, "reject"),
+                row("Move only, app", { copy: false }, { target: "app" }, "reject"),
+                row("Move only, launcher", { copy: false, launcher: true }, { target: "panel" }, "reject"),
+                row("Shift asks for Move, Trash", { modifiers: Qt.ShiftModifier }, {}, "reject"),
+                row("Shift asks for Move, app", { modifiers: Qt.ShiftModifier }, { target: "app" }, "reject"),
+                row("Shift without Move, app", { modifiers: Qt.ShiftModifier, move: false }, { target: "app" }, "open"),
+                row("Copy only, Trash", { move: false }, {}, "reject"),
+                row("Copy only, app", { move: false }, { target: "app" }, "open"),
+                row("no files, Trash", { files: false }, {}, "reject"),
+                row("no files, app", { files: false }, { target: "app" }, "open"),
+                row("Ctrl, Trash", { modifiers: Qt.ControlModifier }, {}, "reject"),
+                row("Alt, Trash", { modifiers: Qt.AltModifier }, {}, "reject"),
+                row("Ctrl, app", { modifiers: Qt.ControlModifier }, { target: "app" }, "open"),
+                row("no data", { urls: 0 }, {}, "reject"),
+                row("dock sliding in, Trash", {}, { settled: false }, "reject"),
+                row("dock sliding in, app", {}, { settled: false, target: "app" }, "reject"),
+                row("Trash slid under the pointer", {}, { highlighted: false }, "reject"),
+                row("app slid under the pointer", {}, { target: "app", highlighted: false }, "reject"),
+                row("files on an app", {}, { target: "app" }, "open"),
+                row("files on the background", {}, { target: "panel" }, "reject"),
+                row("launcher on the background", { launcher: true }, { target: "panel" }, "pin"),
+                row("launcher on an app", { launcher: true }, { target: "app" }, "pin"),
+                row("launcher outside the panel", { launcher: true }, { target: "" }, "reject"),
+                row("files outside the panel", {}, { target: "" }, "reject"),
+            ]
+        }
+        function test_dropDecision(data) {
+            compare(ExternalDrop.decide(data.offer, data.dock), data.expected)
+        }
+
+        Component {
+            id: dragFilesMock
+            QtObject {
+                property bool redeemable: true
+                signal released(var urls)
+                function release() { return redeemable }
+                function discard() {}
+            }
+        }
+
+        function test_dropOnTrashIsTakenOnlyIfItsFilesCanBeTold() {
+            addTasks(["A"])
+            DockModel.showTrash(1)
+            let dock = makeDock(2)
+            let area = findChild(dock, "externalDropArea")
+            let trash = items(dock)[1]
+            let at = trash.mapToItem(area, trash.width / 2, trash.height / 2)
+            for (const redeemable of [true, false]) {
+                DockModel.trash.trashed = []
+                area._offer = { copy: true, move: true, files: true }
+                let files = dragFilesMock.createObject(area, { redeemable: redeemable })
+                area._files = files
+                tryVerify(() => area._aim(at.x, at.y) && area.dropTarget === trash)
+                compare(area._dropWithTrash({ x: at.x, y: at.y }), redeemable)
+                compare(DockModel.trash.trashed.length, 0, "nothing before the check")
+                files.released(redeemable ? ["file:///tmp/a.txt"] : [])
+                compare(DockModel.trash.trashed.map(String), redeemable ? ["file:///tmp/a.txt"] : [])
+                area._finish()
+            }
         }
 
         function addGroupTask(name = "Grouped") {
@@ -97,6 +376,39 @@ Item {
             settleDeferredCallbacks()
             tryVerify(() => DockVisibility.panelRect.width > 0)
             return dock
+        }
+
+        function test_borderedDotsClearNeighborBadges_data() {
+            let rows = []
+            for (let edge of [0, 1, 2, 3]) {
+                for (let position of [0, 1]) {
+                    rows.push({ tag: "edge-" + edge + "-position-" + position, edge: edge, position: position })
+                }
+            }
+            return rows
+        }
+        function test_borderedDotsClearNeighborBadges(data) {
+            DockView.edge = data.edge
+            Decorations.badge.slot = T.badgeSlots[data.position]
+            DockSettings.attentionAnimation = 0
+            DockSettings.iconSize = 24
+            DockSettings.iconSpacing = 0
+            DockSettings.borderEnabled = true
+            addTasks(["A", "B"], { IsActive: true, ChildCount: 3 })
+            let dock = makeDock(2)
+            let its = items(dock)
+            NotificationTracker.setUnread("a", 5)
+            NotificationTracker.setUnread("b", 5)
+            let badges = its.map(item => T.badge(item))
+            tryVerify(() => badges.every(badge => badge.visible))
+            let box = item => item.mapToItem(dock, 0, 0, item.width, item.height)
+            let apart = (a, b) => a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y
+            for (let width = 1; width <= 6; ++width) {
+                DockSettings.borderWidth = width
+                tryVerify(() => its.every(item => T.indicatorDots(item).length === 3
+                    && T.indicatorDots(item).every(dot => badges.every(badge => apart(box(dot), box(badge))))),
+                    1000, "border " + width + ": a dot lies under a badge")
+            }
         }
 
         // Item center in stage coordinates (valid while the item is at rest scale 1).
@@ -426,44 +738,6 @@ Item {
             verifySeparatorIconCenter(separator, pinnedIcon, runningIcon, panel)
         }
 
-        function test_dropIndicatorSecondaryCenter_data() {
-            return dockEdges()
-        }
-
-        function test_dropIndicatorSecondaryCenter(data) {
-            DockView.edge = data.edge
-            DockSettings.maxZoomFactor = 1
-            DockSettings.previewEnabled = false
-            addTasks(["A", "B", "C"])
-            let dock = makeDock(3)
-            let its = items(dock)
-            let panel = its[0].parent.parent
-            // Isolate insertion-marker geometry from the hold-to-drag gesture.
-            dock._dragSourceIndex = 0
-            dock._dragTargetIndex = 2
-            dock._dragActive = true
-            let indicator = T.findFirst(dock, o => o.z === 150 && o.radius === 1
-                && o.color !== undefined && primaryExtent(o) === 2)
-            verify(indicator, "drop indicator not found")
-            tryCompare(indicator, "visible", true)
-            let icon = T.iconImage(its[2])
-            verify(icon)
-            let marker = drawnBounds(indicator, panel)
-            let bounds = drawnBounds(icon, panel)
-            let markerNear = DockView.isVertical ? marker.x : marker.y
-            let markerExtent = DockView.isVertical ? marker.width : marker.height
-            let iconNear = DockView.isVertical ? bounds.x : bounds.y
-            let iconExtent = DockView.isVertical ? bounds.width : bounds.height
-            fuzzyCompare(markerNear, Kirigami.Units.largeSpacing, 1e-6)
-            fuzzyCompare(markerNear, iconNear, 1e-6)
-            fuzzyCompare(markerExtent, DockSettings.iconSize, 1e-6)
-            fuzzyCompare(markerExtent, iconExtent, 1e-6)
-            fuzzyCompare(secondaryCenter(marker),
-                         (DockView.isVertical ? panel.width : panel.height) / 2, 1e-6)
-            dock.cancelDrag()
-            tryCompare(indicator, "visible", false)
-        }
-
         function test_hoveredIndexHitTestWithSymmetricPadding_data() {
             return dockEdges()
         }
@@ -501,8 +775,8 @@ Item {
             DockSettings.iconSize = data.size
             DockSettings.iconSpacing = data.spacing
             DockSettings.maxZoomFactor = 2.0
-            DockSettings.badgePosition = data.pos
-            DockSettings.badgeDisplayMode = data.mode
+            Decorations.badge.slot = T.badgeSlots[data.pos]
+            Decorations.badge.style = T.badgeStyles[data.mode]
             DockSettings.attentionAnimation = 0
             DockSettings.previewEnabled = false
             let names = []
@@ -526,6 +800,403 @@ Item {
             verify(b.y + b.height <= dock.height + 0.01, "badge bottom edge " + (b.y + b.height) + " > " + dock.height)
         }
 
+        function test_overfullRowHoversTheVisibleEdgeIcon_data() {
+            let rows = []
+            for (const spread of [0.6, 1.2, 2.4]) {
+                for (const style of [0, 1])
+                    rows.push({ tag: "spread" + spread + "-style" + style, spread: spread, style: style })
+            }
+            return rows
+        }
+
+        // Icon 0 rests entirely off screen; hovering the visible icon next to
+        // the edge must not bring it in and hand it the hover (and the click).
+        function test_overfullRowHoversTheVisibleEdgeIcon(data) {
+            root.width = 1280
+            root.height = 316
+            DockSettings.iconSize = 64
+            DockSettings.iconSpacing = 0
+            DockSettings.maxZoomFactor = 2.0
+            DockSettings.zoomSpreadFactor = data.spread
+            DockSettings.zoomStyle = data.style
+            DockSettings.zoomAnimationPreset = 3
+            DockSettings.previewEnabled = false
+            let names = []
+            for (let i = 0; i < 22; ++i)
+                names.push("App" + i)
+            addTasks(names)
+            let dock = makeDock(22)
+            let its = items(dock)
+            verify(drawnBounds(its[0]).x + 64 <= 0.01, "fixture: icon 0 rests off screen")
+            mouseMove(stage, 10, centerOf(its[1]).y)
+            tryCompare(dock, "hoveredIndex", 1)
+            settleDeferredCallbacks()
+            compare(dock.hoveredIndex, 1)
+        }
+
+        // The end icon of a nearly full row is kept on screen and overlaps its
+        // taller neighbour, which must stay hovered where only it is drawn.
+        function test_crowdedRowHoversTheExposedEndOfATallerIcon_data() {
+            return dockEdges()
+        }
+
+        function test_crowdedRowHoversTheExposedEndOfATallerIcon(data) {
+            const vertical = data.edge >= 2
+            root.width = vertical ? 316 : 1280
+            root.height = vertical ? 1280 : 316
+            DockView.edge = data.edge
+            DockSettings.iconSize = 64
+            DockSettings.iconSpacing = 0
+            DockSettings.maxZoomFactor = 2.0
+            DockSettings.zoomSpreadFactor = 0.8
+            DockSettings.zoomAnimationPreset = 3
+            DockSettings.previewEnabled = false
+            let names = []
+            for (let i = 0; i < 20; ++i)
+                names.push("App" + i)
+            addTasks(names)
+            let dock = makeDock(20)
+            let its = items(dock)
+
+            const move = (along, across) => vertical ? mouseMove(stage, across, along) : mouseMove(stage, along, across)
+            const rest = centerOf(its[1])
+            move(71, vertical ? rest.x : rest.y)
+            tryVerify(() => its[1].currentScale > 1.5, 2000)
+            settleDeferredCallbacks()
+
+            const first = drawnBounds(its[0])
+            const second = drawnBounds(its[1])
+            // Just inside the second icon's end away from the screen edge.
+            const across = data.edge === 0 ? second.y + second.height - 3
+                         : data.edge === 1 ? second.y + 3
+                         : data.edge === 2 ? second.x + second.width - 3
+                         : second.x + 3
+            const centre = rect => primaryNear(rect) + primaryExtent(rect) / 2
+            verify(Math.abs(centre(first) - 71) < Math.abs(centre(second) - 71), "fixture: the first icon is closer")
+            verify(primaryNear(second) < 71, "fixture: the second icon is under the pointer")
+            verify(vertical ? across < first.x || across > first.x + first.width
+                            : across < first.y || across > first.y + first.height, "fixture: the first icon is shorter")
+
+            move(71, across)
+            tryCompare(dock, "hoveredIndex", 1)
+        }
+
+        // The whole magnified icon takes the pointer, out to its far end, and
+        // a name past double size stands clear of it.
+        function test_highestZoomKeepsTheIconInReachAndTheNameClear_data() {
+            return dockEdges()
+        }
+
+        function test_highestZoomKeepsTheIconInReachAndTheNameClear(data) {
+            const vertical = data.edge >= 2
+            const depth = DockView.surfaceHeight(48, 8, 8.0, vertical ? 278 : 36, 8)
+            root.width = vertical ? depth : 1280
+            root.height = vertical ? 1280 : depth
+            DockView.edge = data.edge
+            DockSettings.iconSize = 48
+            DockSettings.maxZoomFactor = 8.0
+            DockSettings.zoomAnimationPreset = 3
+            DockSettings.previewEnabled = false
+            addTasks(["App0", "App1", "App2", "App3", "App4"], { IsWindow: false, IsLauncher: true })
+            let dock = makeDock(5)
+            let middle = items(dock)[2]
+
+            const rest = centerOf(middle)
+            mouseMove(stage, rest.x, rest.y)
+            tryVerify(() => middle.currentScale > 7.9, 2000)
+            const icon = drawnBounds(T.iconImage(middle))
+            const farEnd = data.edge === 0 ? Qt.point(rest.x, icon.y + icon.height - 2)
+                         : data.edge === 1 ? Qt.point(rest.x, icon.y + 2)
+                         : data.edge === 2 ? Qt.point(icon.x + icon.width - 2, rest.y)
+                         : Qt.point(icon.x + 2, rest.y)
+            mouseMove(stage, farEnd.x, farEnd.y)
+            settleDeferredCallbacks()
+            compare(dock.hoveredIndex, 2)
+
+            // Input follows the icons as they are drawn, not the zoom's reserve.
+            for (const it of items(dock)) {
+                const drawn = drawnBounds(T.iconImage(it))
+                verify(takesInput(drawn.x + drawn.width / 2, drawn.y + drawn.height / 2), "icon " + it.index)
+            }
+            const end = drawnBounds(items(dock)[4])
+            const beside = vertical ? Qt.point(farEnd.x, end.y + end.height + 3) : Qt.point(end.x + end.width + 3, farEnd.y)
+            verify(!takesInput(beside.x, beside.y), "blank space beside the icons takes input")
+            verify(middle.currentScale > 7.9)
+
+            let tooltip = dockTooltip(dock)
+            tryVerify(() => tooltip.visible, 2000)
+            const label = drawnBounds(tooltip)
+            verify(data.edge === 0 ? label.y >= icon.y + icon.height
+                 : data.edge === 1 ? label.y + label.height <= icon.y
+                 : data.edge === 2 ? label.x >= icon.x + icon.width
+                 : label.x + label.width <= icon.x, "the name covers the icon")
+            verify(label.x >= 0 && label.y >= 0 && label.x + label.width <= root.width && label.y + label.height <= root.height,
+                   "the name leaves the surface")
+        }
+
+        function takesInput(x, y) {
+            return DockVisibility.extraInputRects.some(r => x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
+        }
+
+        // What a magnified end icon (or the background around it) reaches past
+        // the panel belongs to the dock, before the panel's start as well.
+        function test_magnifiedEndsKeepThePointerPastThePanel_data() {
+            const rows = []
+            for (const e of dockEdges().filter(e => e.edge === 1 || e.edge === 2))
+                for (const style of [0, 1])
+                    for (const last of [false, true])
+                        rows.push({ tag: e.tag + "-style" + style + (last ? "-last" : "-first"), edge: e.edge, style: style, last: last })
+            return rows
+        }
+        function test_magnifiedEndsKeepThePointerPastThePanel(data) {
+            const vertical = data.edge >= 2
+            const depth = DockView.surfaceHeight(48, 8, 4.0, vertical ? 278 : 36, 8)
+            root.width = vertical ? depth : 1280
+            root.height = vertical ? 1280 : depth
+            DockView.edge = data.edge
+            DockSettings.iconSize = 48
+            DockSettings.maxZoomFactor = 4.0
+            DockSettings.zoomStyle = data.style
+            DockSettings.zoomAnimationPreset = 3
+            DockSettings.previewEnabled = false
+            addTasks(["App0", "App1", "App2", "App3", "App4"], { IsWindow: false, IsLauncher: true })
+            const dock = makeDock(5)
+            const index = data.last ? 4 : 0
+            const end = items(dock)[index]
+            const panel = end.parent.parent
+            const rest = centerOf(end)
+            mouseMove(stage, rest.x, rest.y)
+            tryVerify(() => end.currentScale > 3.9, 2000)
+            const out = (data.last ? 1 : -1) * 38
+            mouseMove(stage, rest.x + (vertical ? 0 : out), rest.y + (vertical ? out : 0))
+            settleDeferredCallbacks()
+            verify(data.last ? panel.mouseX > (vertical ? panel.height : panel.width) : panel.mouseX < 0, "fixture: past the panel")
+            verify(dock._zoomActive, "the zoom collapsed")
+            wait(50)
+            verify(end.currentScale > 2.5, "scale " + end.currentScale)
+            if (data.style === 1)
+                compare(dock.hoveredIndex, index)
+            mouseMove(stage, -1, -1)
+            tryCompare(end, "currentScale", 1.0)
+        }
+
+        // A bouncing icon takes input where it is drawn. A pointer it rises
+        // from stays on it, but clicks and the wheel there go to a neighbour
+        // drawn behind it, on the panel to the icon, else to the window below.
+        // In a dock at rest the region does not follow the icon.
+        function test_bouncingIconTakesInputWhereItIsDrawn_data() {
+            return dockEdges().map(e => {
+                const alone = e.edge === 0 || e.edge === 3
+                return { tag: e.tag + (alone ? "-alone" : "-over-neighbour"), edge: e.edge, style: alone ? 0 : 1 }
+            })
+        }
+        function test_bouncingIconTakesInputWhereItIsDrawn(data) {
+            const vertical = data.edge >= 2
+            const zoom = 8
+            const reach = 14
+            const depth = DockView.surfaceHeight(48, 8, zoom, vertical ? 278 : 36, 8)
+            root.width = vertical ? depth : 1600
+            root.height = vertical ? 1600 : depth
+            DockView.edge = data.edge
+            DockSettings.iconSize = 48
+            DockSettings.maxZoomFactor = zoom
+            DockSettings.zoomStyle = data.style
+            DockSettings.zoomAnimationPreset = 3
+            DockSettings.previewEnabled = false
+            DockSettings.attentionAnimation = 1
+            DockSettings.attentionAnimationDuration = 5
+            addTasks(["A", "B", "C"])
+            const dock = makeDock(3)
+            const item = items(dock)[1]
+            const badge = T.findFirst(item, o => o.objectName === "audioBadge")
+            DockModel.media.setIndicator(1, 1)
+            const panel = item.parent.parent
+            // Outside the item by @p out, on the side away from the screen edge.
+            const past = out => {
+                const icon = drawnBounds(item)
+                return data.edge === 0 ? Qt.point(icon.x + icon.width / 2, icon.y + icon.height + out)
+                    : data.edge === 1 ? Qt.point(icon.x + icon.width / 2, icon.y - out)
+                    : data.edge === 2 ? Qt.point(icon.x + icon.width + out, icon.y + icon.height / 2)
+                    : Qt.point(icon.x - out, icon.y + icon.height / 2)
+            }
+            // From the end of the item at the screen edge.
+            const above = out => past(out - item.secondaryExtent(item.currentScale))
+            settleDeferredCallbacks()
+
+            const before = DockVisibility.panelReports
+            NotificationTracker.setUnread("b", 1)
+            tryVerify(() => item.drawnReach > reach * 0.8, 1000)
+            settleDeferredCallbacks()
+            compare(DockVisibility.extraInputRects.length, 0)
+            compare(DockVisibility.panelReports, before, "region updates for a dock at rest")
+
+            // On the end at the screen edge, which the icon rises from.
+            const inside = past(3 - item.secondaryExtent(1))
+            mouseMove(stage, inside.x, inside.y)
+            tryVerify(() => item.currentScale > zoom - 0.1, 1000)
+            let lowest = Infinity
+            let highest = 0
+            for (let i = 0; i < 90 && (lowest >= 5 || highest < reach * zoom * 0.8); ++i) {
+                wait(16)
+                compare(dock.hoveredIndex, 1)
+                const lift = item.drawnReach * item.currentScale
+                lowest = Math.min(lowest, lift)
+                highest = Math.max(highest, lift)
+                if (lift < 1)
+                    verify(!takesInput(past(10).x, past(10).y), "empty space above a resting icon takes input")
+                else if (lift > 40)
+                    verify(takesInput(past(20).x, past(20).y), "the risen icon takes no input")
+            }
+            verify(highest >= reach * zoom * 0.8 && lowest < 5, "fixture: whole bounce seen, " + lowest + " to " + highest)
+
+            // Where the icon was, 30 px past the panel.
+            const depthOf = p => vertical ? p.x - panel.x : p.y - panel.y
+            const thickness = vertical ? panel.width : panel.height
+            let out = 0
+            const beyond = p => data.edge === 1 || data.edge === 3 ? -depthOf(p) : depthOf(p) - thickness
+            while (beyond(above(out)) < 30) ++out
+            tryVerify(() => item.drawnReach > 13, 2000)
+            settleDeferredCallbacks()
+            // The speaker badge rises along, so it stays clickable.
+            const speaker = badge.mapToItem(stage, badge.width / 2, badge.height / 2)
+            verify(item.badgeAt(item.mapFromItem(stage, speaker.x, speaker.y)) && takesInput(speaker.x, speaker.y), "the badge was left behind")
+
+            const left = above(out)
+            dock.trackPointer(left.x, left.y)
+            compare(dock.hoveredIndex, 1, "a pointer the icon rises from loses it")
+            compare(takesInput(left.x, left.y), data.style === 1)
+            mouseClick(stage, left.x, left.y)
+            mouseWheel(stage, left.x, left.y, 0, 120)
+            const neighbour = dock._pointerTarget()?.item.index ?? -1
+            verify(data.style === 0 ? neighbour === -1 : neighbour === 0 || neighbour === 2, "target " + neighbour)
+            compare(DockActions.callsTo("activate").map(c => c.args[0]), data.style === 0 ? [] : [neighbour])
+            compare(DockActions.callsTo("cycleWindows").map(c => c.args[0]), data.style === 0 ? [] : [neighbour])
+
+            // On the panel, a click on the resting place is one on the icon.
+            if (data.style === 0) {
+                mouseClick(stage, inside.x, inside.y)
+                compare(DockActions.callsTo("activate").map(c => c.args[0]), [1])
+            }
+
+            // A click above the resting icon is not one on it either.
+            tryVerify(() => item.drawnReach < 0.1, 2000)
+            dock.trackPointer(past(30).x, past(30).y)
+            compare(dock.hoveredIndex, -1)
+        }
+
+        // A launch bounce passes the pointer's place every few frames. That
+        // must not keep the zoom of a pointer that has left.
+        function test_leavingBelowABouncingIconEndsTheZoom() {
+            root.width = 800
+            root.height = DockView.surfaceHeight(24, 8, 8, 36, 8)
+            DockSettings.iconSize = 24
+            DockSettings.maxZoomFactor = 8
+            DockSettings.zoomAnimationPreset = 3
+            DockSettings.previewEnabled = false
+            addTasks(["A", "B", "C"])
+            const dock = makeDock(3)
+            const item = items(dock)[1]
+            const panel = item.parent.parent
+            const x = centerOf(item).x
+            const y = panel.mapToItem(stage, 0, panel.height - 46).y
+            mouseMove(stage, x, centerOf(item).y)
+            tryVerify(() => item.currentScale > 7.9, 1000)
+            mouseMove(stage, x, y)
+            // Driven here: the real duration depends on the desktop's settings.
+            const lift = up => { item.drawnReach = up ? 8 : 0; wait(50) }
+            item.animationReach = 8
+            lift(true)
+            verify(dock._belowLiftedIcon(), "fixture: the icon is off the pointer")
+            mouseMove(stage, -1, -1)
+            verify(dock._zoomActive, "the zoom does not wait for the icon")
+            for (let i = 0; i < 6; ++i) lift(i % 2 === 1)
+            verify(!dock._zoomActive, "the bounce holds the zoom")
+        }
+
+        // The pointer's target is the icon seen under it, in front of the
+        // others; the spacing counts only where no icon is drawn.
+        function test_targetIsTheFrontIconAsDrawn_data() {
+            // The sweep runs along the dock: a vertical one differs in its axes only.
+            const rows = []
+            for (const e of dockEdges().filter(e => e.edge === 1 || e.edge === 2))
+                for (const style of [0, 1])
+                    for (const count of e.edge === 1 ? [6, 20] : [20])
+                        for (const zoom of e.edge === 1 ? [1.8, 8] : [8])
+                            rows.push({ tag: e.tag + "-style" + style + "-" + count + "icons-" + zoom + "x", edge: e.edge, style: style, count: count, zoom: zoom })
+            return rows
+        }
+        function test_targetIsTheFrontIconAsDrawn(data) {
+            const vertical = data.edge >= 2
+            const depth = DockView.surfaceHeight(48, 8, data.zoom, vertical ? 278 : 36, 8)
+            root.width = vertical ? depth : 1108
+            root.height = vertical ? 1108 : depth
+            DockView.edge = data.edge
+            DockSettings.iconSize = 48
+            DockSettings.iconSpacing = 4
+            DockSettings.maxZoomFactor = data.zoom
+            DockSettings.zoomStyle = data.style
+            DockSettings.zoomAnimationPreset = 3
+            DockSettings.previewEnabled = false
+            const names = []
+            for (let i = 0; i < data.count; ++i) names.push("App" + i)
+            addTasks(names, { IsWindow: false, IsLauncher: true })
+            const dock = makeDock(data.count)
+            const its = items(dock)
+            const panel = its[0].parent.parent
+            const start = primaryNear(drawnBounds(its[0]))
+            const length = data.count * 52 - 4
+            const across = vertical ? centerOf(its[0]).x : centerOf(its[0]).y
+            // Every 7 px, and halfway between any two icons.
+            const cursors = []
+            for (let x = start - 6; x <= start + length + 6; x += 7) cursors.push(x)
+            for (let i = 1; i < data.count; ++i) cursors.push(start + i * 52 - 2)
+
+            let onIcon = 0
+            for (const cursor of cursors) {
+                const x = vertical ? across : cursor
+                const y = vertical ? cursor : across
+                const last = dock.hoveredIndex
+                mouseMove(stage, x, y)
+                // Hover engages the zoom, which then moves the icons.
+                dock.updateHoveredItem()
+                dock.updateHoveredItem()
+                const slots = its.map(it => {
+                    const r = drawnBounds(it)
+                    return { near: primaryNear(r), far: primaryNear(r) + primaryExtent(r), z: it.z }
+                })
+                let front = -1
+                slots.forEach((slot, i) => {
+                    if (cursor >= slot.near && cursor <= slot.far && (front < 0 || slot.z >= slots[front].z)) front = i
+                })
+                if (front < 0) continue
+                ++onIcon
+                compare(dock.hoveredIndex, front, "cursor " + cursor + " of " + start + " to " + (start + length))
+                if (data.zoom > 2) continue
+
+                // The choice of v0.14: closest slot, the spacing included.
+                let old = -1
+                let best = Infinity
+                let second = Infinity
+                slots.forEach((slot, i) => {
+                    const half = (slot.far - slot.near) / 2
+                    let dist = Math.abs(cursor - (slot.near + slot.far) / 2)
+                    if (data.style === 0) {
+                        if (dist > half + 2) return
+                    } else {
+                        dist /= half
+                        if (dist >= (i === last ? 1.25 : 1)) return
+                        if (i === last) dist *= 0.75
+                    }
+                    if (dist < best) { second = best; best = dist; old = i }
+                    else second = Math.min(second, dist)
+                })
+                // Rounding decides between two icons that are equally close.
+                if (old >= 0 && second - best > 1e-3 && cursor >= slots[old].near && cursor <= slots[old].far)
+                    compare(dock.hoveredIndex, old, "differs from v0.14 at " + cursor)
+            }
+            verify(onIcon > cursors.length * 0.7, "fixture: " + onIcon + " of " + cursors.length + " on an icon")
+        }
+
         function test_offscreenIconBadgeDoesNotIntrudeIntoVisibleNeighbor() {
             root.width = 1280
             root.height = 316
@@ -533,8 +1204,9 @@ Item {
             DockSettings.iconSize = 96
             DockSettings.iconSpacing = 2
             DockSettings.maxZoomFactor = 2.0
-            DockSettings.badgePosition = 0
-            DockSettings.badgeDisplayMode = 0
+            Decorations.badge.slot = Decoration.TopRight
+            Decorations.badge.style = Decoration.Number
+            Decorations.status.style = Decoration.Icon
             DockSettings.attentionAnimation = 0
             DockSettings.previewEnabled = false
             let names = []
@@ -592,18 +1264,17 @@ Item {
 
             // The nearest-drop midpoint and trailing hit edge both move with
             // the running zone. Raw Flow coordinates select the wrong task.
-            dock._dragSourceIndex = 2
+            dock._dragItem = its[2]
             let a = drawnBounds(its[2], dock)
             let b = drawnBounds(its[3], dock)
             let midpoint = (primaryNear(a) + primaryExtent(a) / 2
                 + primaryNear(b) + primaryExtent(b) / 2) / 2
             compare(dock.computeDropIndex(midpoint - 1), 2)
             compare(dock.computeDropIndex(midpoint + 1), 3)
-            if (!DockView.isVertical) {
-                let panelBounds = drawnBounds(its[2], its[2].parent.parent)
-                compare(dock.computeExternalDropIndex(panelBounds.x + panelBounds.width - 1), 2)
-                compare(dock.computeExternalDropIndex(panelBounds.x - 1), -1)
-            }
+            dock._dragItem = null
+            let panelBounds = drawnBounds(its[2], its[2].parent.parent)
+            compare(dock.computeExternalDropIndex(primaryNear(panelBounds) + primaryExtent(panelBounds) - 1), 2)
+            compare(dock.computeExternalDropIndex(primaryNear(panelBounds) - 1), -1)
             let drawn = drawnBounds(its[2])
             let point = DockView.isVertical
                 ? Qt.point(drawn.x + drawn.width / 2, drawn.y + drawn.height - 1)
@@ -655,6 +1326,58 @@ Item {
                                     0) + Kirigami.Units.largeSpacing * 2
             expected = Math.max(expected, Kirigami.Units.gridUnit * 6)
             tryVerify(() => Math.abs(primaryExtent(DockVisibility.panelRect) - expected) <= 1)
+        }
+
+        function test_restingPlaceIgnoresSlideAndZoom_data() {
+            let rows = []
+            for (const e of dockEdges()) {
+                for (const border of [false, true]) {
+                    for (const scale of [1, 1.25, 1.5])
+                        rows.push({ tag: e.tag + (border ? " border " : " plain ") + scale, edge: e.edge, border: border, scale: scale })
+                }
+            }
+            return rows
+        }
+
+        function test_restingPlaceIgnoresSlideAndZoom(data) {
+            // Dodge looks for overlapping windows at the reported resting place.
+            const resting = () => { let r = DockVisibility.restExtent; return [r.start, r.length, r.thickness].join() }
+            // An odd dock on an even surface starts at half a pixel.
+            root.width = 800
+            root.height = 600
+            DockView.edge = data.edge
+            DockView.displayScale = data.scale
+            DockSettings.borderEnabled = data.border
+            DockSettings.iconSize = 47
+            DockSettings.iconSpacing = 5
+            DockSettings.zoomStyle = 0
+            DockSettings.previewEnabled = false
+            addTasks(["Task 0", "Task 1", "Task 2", "Task 3"])
+            let dock = makeDock(4)
+            const panel = panelBackground(dock).parent
+            tryCompare(panel, "restLength", 4 * 47 + 3 * 5 + 2 * Kirigami.Units.largeSpacing)
+            verify(panel.restLength % 2 === 1)
+            wait(Kirigami.Units.longDuration + 50)
+            const rect = DockVisibility.panelRect
+            const extent = primaryExtent(rect)
+            const rest = DockVisibility.restExtent
+            verify(rest !== null, "no resting place reported")
+            // Exactly the painted background on the sides a window can touch.
+            compare(rest.start, DockView.isVertical ? rect.y : rect.x)
+            compare(rest.length, extent)
+            const near = DockView.floatingPadding
+            compare(near + rest.thickness, [rect.y + rect.height, dock.height - rect.y, rect.x + rect.width, dock.width - rect.x][data.edge])
+            const place = resting()
+
+            let drawn = drawnBounds(items(dock)[1])
+            mouseMove(stage, drawn.x + drawn.width / 2, drawn.y + drawn.height / 2)
+            tryVerify(() => primaryExtent(DockVisibility.panelRect) > extent + 5, 3000, "panel did not grow")
+            compare(resting(), place)
+            mouseMove(stage, -1, -1)
+
+            DockVisibility.dockVisible = false
+            wait(Kirigami.Units.longDuration / 2)
+            compare(resting(), place)
         }
 
         function test_separatedParabolicHoverPreservesGapAndRestProxy_data() {
@@ -713,8 +1436,7 @@ Item {
             tryCompare(its[2], "currentScale", DockSettings.maxZoomFactor)
             fuzzyCompare(its[1].zoomScale, its[3].zoomScale, 1e-6)
             verify(its[1].zoomScale > its[0].zoomScale && its[0].zoomScale > 1.0)
-            compare(its[2].z, 1)
-            compare(its[1].z, 0)
+            verify(its[2].z > its[1].z, "the hovered icon is in front")
         }
 
         function panelEdges() {
@@ -725,6 +1447,78 @@ Item {
         // Parabolic (default): the magnified row pushes neighbours aside and the
         // reported dock background grows by the row's growth, evenly on both
         // sides for a middle icon, then returns to its rest extent.
+        function panelBackground(dock) {
+            return T.findFirst(dock, o => o.fillColor !== undefined)
+        }
+
+        // The border must not move or resize a dock that has none.
+        function test_panelWithoutBorderKeepsItsGeometry() {
+            root.width = 801
+            DockView.displayScale = 1.25
+            addTasks(["A", "B"])
+            let background = panelBackground(makeDock(2))
+            compare(background.border.width, 0)
+            compare(background.x, 0)
+            compare(background.y, 0)
+            compare(background.width, background.parent.width)
+            compare(background.height, background.parent.height)
+        }
+
+        function test_borderSitsOnDevicePixels_data() {
+            let rows = []
+            for (const scale of [1, 1.25, 1.5, 1.75, 2]) {
+                for (const edge of [0, 1, 2, 3])
+                    rows.push({ tag: scale + " edge " + edge, scale: scale, edge: edge })
+            }
+            return rows
+        }
+
+        function test_borderSitsOnDevicePixels(data) {
+            root.width = 801
+            root.height = 443
+            DockView.edge = data.edge
+            DockView.displayScale = data.scale
+            DockSettings.borderEnabled = true
+            addTasks(["A", "B", "C"])
+            let dock = makeDock(3)
+            let background = panelBackground(dock)
+            function verifyAligned(when) {
+                let p = background.mapToItem(dock, 0, 0)
+                // The scene is stretched over a buffer of whole pixels.
+                let sx = Math.round(dock.width * data.scale) / dock.width
+                let sy = Math.round(dock.height * data.scale) / dock.height
+                for (const device of [p.x * sx, (p.x + background.width) * sx, p.y * sy, (p.y + background.height) * sy,
+                                      background.border.width * data.scale])
+                    verify(Math.abs(device - Math.round(device)) < 1e-6, when + ": " + device + " device px")
+                verify(background.border.width * data.scale >= 1)
+            }
+            verifyAligned("at rest")
+            let c = centerOf(items(dock)[1])
+            mouseMove(stage, c.x, c.y)
+            tryVerify(() => items(dock)[1].zoomScale > 1.5)
+            verifyAligned("zoomed")
+        }
+
+        // The compositor blurs exactly the fill as drawn: aligned edges minus
+        // the rendered stroke, also after a live width change.
+        function test_reportedFillExcludesTheRenderedBorder() {
+            root.width = 801
+            DockView.displayScale = 2
+            DockSettings.borderEnabled = true
+            addTasks(["A", "B"])
+            let dock = makeDock(2)
+            let background = panelBackground(dock)
+            for (const width of [1, 6]) {
+                DockSettings.borderWidth = width
+                let p = background.mapToItem(dock, 0, 0)
+                tryVerify(() => DockView.fillRect.x === p.x + width, 1000)
+                compare(DockView.fillRect.y, p.y + width)
+                compare(DockView.fillRect.width, background.width - 2 * width)
+                compare(DockView.fillRect.height, background.height - 2 * width)
+                compare(DockView.fillRadius, background.radius - width)
+            }
+        }
+
         function test_parabolicHoverGrowsBackgroundAndPushesNeighbours() {
             addTasks(["A", "B", "C", "D", "E"])
             let dock = makeDock(5)
@@ -918,6 +1712,31 @@ Item {
             compare(PreviewController.parentIndex, 1)
         }
 
+        function test_tooltipShowsMarkupAsText() {
+            const title = "<img src='x'><b>Bold</b>"
+            DockSettings.previewEnabled = false
+            addTasks([title])
+            let dock = makeDock(1)
+            hoverItem(items(dock)[0])
+            tryVerify(() => T.findFirst(dock, o => o.text === title && o.visible) !== null)
+            compare(T.findFirst(dock, o => o.text === title && o.visible).textFormat, Text.PlainText)
+        }
+
+        function test_tooltipIsOneLineWithinTheScreen_data() {
+            return [{ tag: "line-breaks", title: "One\nTwo\u2028Three\r\nFour" }, { tag: "long", title: "Long ".repeat(500) }]
+        }
+
+        function test_tooltipIsOneLineWithinTheScreen(data) {
+            DockSettings.previewEnabled = false
+            addTasks([data.title])
+            const dock = makeDock(1)
+            hoverItem(items(dock)[0])
+            tryVerify(() => T.findFirst(dock, o => o.text === data.title && o.visible) !== null)
+            const label = T.findFirst(dock, o => o.text === data.title && o.visible)
+            compare(label.lineCount, 1)
+            verify(label.width <= dock.width, label.width + " in " + dock.width)
+        }
+
         function test_previewDisabledFallsBackToTooltip() {
             DockSettings.previewEnabled = false
             addTasks(["Konsole"])
@@ -998,6 +1817,7 @@ Item {
             DockView.edge = data.edge
             DockSettings.maxZoomFactor = 1.6
             let depth = DockView.surfaceHeight(DockSettings.iconSize, 8, 1.6, 36, 8)
+            PreviewController.popupDistance = depth
             root.width = DockView.isVertical ? depth : 800
             root.height = DockView.isVertical ? 800 : depth
             addTasks(["Window"])
@@ -1061,6 +1881,561 @@ Item {
             // resume the ordinary launcher/text tooltip path.
             PreviewController.hidePreview()
             tryCompare(tooltip, "visible", true, 2000)
+        }
+
+        // --- Speaker badge and media keys ---
+
+        function test_speakerBadgeClickMutesInsteadOfActivating_data() {
+            return dockEdges()
+        }
+
+        function test_speakerBadgeClickMutesInsteadOfActivating(data) {
+            DockView.edge = data.edge
+            addTasks(["A", "B"])
+            let dock = makeDock(2)
+            let item = items(dock)[1]
+            let badge = T.findFirst(item, o => o.objectName === "audioBadge")
+            verify(!badge.visible)
+            DockModel.media.setIndicator(1, 1)
+            tryCompare(badge, "opacity", 1)
+
+            // Zoomed: the badge moves with the icon.
+            hoverItem(item)
+            tryVerify(() => item.currentScale > 1.5)
+            for (let i = 0; i < 3; ++i) {
+                let p = badge.mapToItem(stage, badge.width / 2, badge.height / 2)
+                mouseMove(stage, p.x, p.y)
+                wait(20)
+            }
+            compare(dock.hoveredIndex, 1)
+            let p = badge.mapToItem(stage, badge.width / 2, badge.height / 2)
+            mouseClick(stage, p.x, p.y, Qt.LeftButton)
+            compare(DockModel.media.muteToggles, ["w-B"])
+            compare(DockActions.callsTo("activate").length, 0)
+
+            // The rest of the icon still activates.
+            let c = item.mapToItem(stage, item.width / 2, item.height / 2)
+            mouseClick(stage, c.x, c.y, Qt.LeftButton)
+            compare(DockActions.callsTo("activate").length, 1)
+            compare(DockModel.media.muteToggles, ["w-B"])
+        }
+
+        // The selected task's neighbour quits or moves: keys and zoom stay with it.
+        function test_keyboardSelectionFollowsItsTask() {
+            addTasks(["A", "B", "C"])
+            const dock = makeDock(3)
+            for (let i = 0; i < 3; ++i) DockModel.media.setIndicator(i, 1)
+            dock.startKeyboardNavigation()
+            keyClick(Qt.Key_Right)
+            compare(dock.hoveredIndex, 1)
+            keyClick(Qt.Key_Up)
+            verify(PreviewController.previewKeyboardActive)
+            PreviewController.followedIndex = 0
+            DockModel.tasksModel.removeTask(0)
+            compare(dock.hoveredIndex, 0)
+            keyClick(Qt.Key_Escape)
+            keyClick(Qt.Key_M)
+            compare(DockModel.media.muteToggles, ["w-B"])
+            const item = items(dock)[0]
+            tryCompare(dock, "hoveredName", "B")
+            tryCompare(item, "currentScale", DockSettings.maxZoomFactor)
+        }
+
+        function test_keyboardSelectionEndsWithItsTask() {
+            addTasks(["A", "B", "C"])
+            const dock = makeDock(3)
+            for (let i = 0; i < 3; ++i) DockModel.media.setIndicator(i, 1)
+            dock.startKeyboardNavigation()
+            keyClick(Qt.Key_Right)
+            DockModel.tasksModel.removeTask(1)
+            compare(dock.hoveredIndex, -1)
+            keyClick(Qt.Key_M)
+            keyClick(Qt.Key_Return)
+            compare(DockModel.media.muteToggles, [])
+            compare(DockActions.callsTo("activate").length, 0)
+        }
+
+        // Closing the last window of a pinned application: its row goes, then
+        // the launcher appears.
+        function test_keyboardSelectionReturnsToTheLauncher() {
+            const url = "applications:b.desktop"
+            addTasks(["A"])
+            addTasks(["B"], { LauncherUrl: url })
+            addTasks(["C"])
+            const dock = makeDock(3)
+            dock.startKeyboardNavigation()
+            keyClick(Qt.Key_Right)
+            DockModel.tasksModel.removeTask(1)
+            compare(dock.hoveredIndex, -1)
+            // Another window of the application is not the selected one.
+            DockModel.tasksModel.addTask({ display: "B 2", IsWindow: true, WinIdList: ["w-B2"], LauncherUrl: url })
+            compare(dock.hoveredIndex, -1)
+            DockModel.tasksModel.addTask({ display: "B", IsWindow: false, LauncherUrl: url })
+            compare(dock.hoveredIndex, 3)
+            tryCompare(dock, "hoveredName", "B")
+        }
+
+        function test_volumeKeysLeaveAReadOnlyVolume() {
+            addTasks(["A"])
+            const dock = makeDock(1)
+            Object.assign(PreviewController.media, { hasPlayer: true, hasAudio: true, volumeWritable: false })
+            dock.startKeyboardNavigation()
+            keyClick(Qt.Key_Up)
+            keyClick(Qt.Key_Minus)
+            compare(PreviewController.callsTo("media.adjustVolume").length, 0)
+        }
+
+        // The item under a held button can become another one before the release.
+        function test_speakerBadgeClickBelongsToThePressedItem_data() {
+            return [
+                { tag: "same-item", press: "badge", replaced: false, toggles: ["w-B"] },
+                { tag: "item-replaced", press: "badge", replaced: true, toggles: [] },
+                { tag: "pressed-off-the-badge", press: "icon", replaced: false, toggles: [] },
+            ]
+        }
+
+        function test_speakerBadgeClickBelongsToThePressedItem(data) {
+            addTasks(["A", "B"])
+            const dock = makeDock(2)
+            const item = items(dock)[1]
+            const badge = T.findFirst(item, o => o.objectName === "audioBadge")
+            DockModel.media.setIndicator(1, 1)
+            tryCompare(badge, "opacity", 1)
+            hoverItem(item)
+            tryCompare(item, "currentScale", DockSettings.maxZoomFactor)
+            const onBadge = () => badge.mapToItem(stage, badge.width / 2, badge.height / 2)
+            for (let i = 0; i < 3; ++i) {
+                mouseMove(stage, onBadge().x, onBadge().y)
+                wait(20)
+            }
+            const from = data.press === "badge" ? onBadge() : item.mapToItem(stage, item.width / 2, item.height / 2)
+            mousePress(stage, from.x, from.y, Qt.LeftButton)
+            if (data.replaced)
+                DockModel.tasksModel.setTaskData(1, "WinIdList", ["w-other"])
+            mouseRelease(stage, onBadge().x, onBadge().y, Qt.LeftButton)
+            compare(DockModel.media.muteToggles, data.toggles)
+            compare(DockActions.callsTo("activate").length, 0)
+        }
+
+        function insideRegion(rect) {
+            const rects = [DockVisibility.panelRect].concat(DockVisibility.extraInputRects)
+            const inset = 0.5
+            const corners = [[inset, inset], [rect.width - inset, inset], [inset, rect.height - inset], [rect.width - inset, rect.height - inset]]
+            return corners.every(([x, y]) => rects.some(r => rect.x + x >= r.x && rect.x + x <= r.x + r.width
+                                                          && rect.y + y >= r.y && rect.y + y <= r.y + r.height))
+        }
+
+        // Next to a badge that hangs over the icon, the speaker still gets
+        // every click on it: the window below must not.
+        function test_speakerBadgeIsInsideTheInputRegion_data() { return dockEdges() }
+        function test_speakerBadgeIsInsideTheInputRegion(data) {
+            DockView.edge = data.edge
+            root.height = 800
+            Object.assign(DockSettings, { iconSize: 96, iconSpacing: 6, maxZoomFactor: 2.0, previewEnabled: false })
+            const slot = [Decoration.Bottom, Decoration.Top, Decoration.Right, Decoration.Left][data.edge]
+            Decorations.badge.slot = slot
+            Decorations.audio.slot = slot
+            addTasks(["A", "B"])
+            const dock = makeDock(2)
+            const item = items(dock)[0]
+            NotificationTracker.setUnread("a", 8)
+            DockModel.media.setIndicator(0, 1)
+            const badge = T.findFirst(item, o => o.objectName === "audioBadge")
+            tryCompare(badge, "opacity", 1)
+            const bounds = () => badge.mapToItem(dock, 0, 0, badge.width, badge.height)
+            tryVerify(() => insideRegion(bounds()), 1000, "at rest " + bounds())
+            hoverItem(item)
+            tryCompare(item, "currentScale", 2.0)
+            tryVerify(() => insideRegion(bounds()), 1000, "zoomed " + bounds())
+            const r = badge.mapToItem(stage, 0, 0, badge.width, badge.height)
+            const [x, y] = [[r.x + r.width / 2, r.y + r.height - 2], [r.x + r.width / 2, r.y + 2],
+                            [r.x + r.width - 2, r.y + r.height / 2], [r.x + 2, r.y + r.height / 2]][data.edge]
+            mouseClick(stage, x, y)
+            compare(DockModel.media.muteToggles, ["w-A"])
+        }
+
+        // The indicator area stops growing at double size, the icon does not:
+        // nothing around it may be cut off at the edge of the surface.
+        function test_strongZoomKeepsDecorationsOnTheSurface_data() { return dockEdges() }
+        function test_strongZoomKeepsDecorationsOnTheSurface(data) {
+            DockView.edge = data.edge
+            root.width = 1000
+            root.height = 800
+            Object.assign(DockSettings, { iconSize: 64, maxZoomFactor: 8.0, floating: false, previewEnabled: false })
+            Decorations.progress.style = Decoration.Number
+            Decorations.windows.spec = "background=pill;size=1.6"
+            const url = "applications:a.desktop"
+            addTasks(["A", "B", "C"], { LauncherUrl: url, LauncherUrlWithoutIcon: url, IsActive: true, ChildCount: 3 })
+            const dock = makeDock(3)
+            const item = items(dock)[1]
+            LauncherEntryTracker.setEntry(url, { progress: 60, progressVisible: true })
+            NotificationTracker.setSniMetadata("b", { overlayIconName: "mail-unread" })
+            NotificationTracker.setUnread("b", 8)
+            const layer = T.findFirst(item, o => o.decorationRect !== undefined)
+            const kinds = [Decoration.Windows, Decoration.Badge, Decoration.Status, Decoration.Progress]
+            for (const kind of kinds) tryVerify(() => layer.decorationRect(kind) !== null, 1000, "kind " + kind)
+            for (const zoomed of [false, true]) {
+                if (zoomed) {
+                    hoverItem(item)
+                    tryVerify(() => item.currentScale > 7.9, 3000, "not magnified")
+                }
+                for (const kind of kinds) {
+                    const inner = layer.decorationRect(kind)
+                    const r = layer.mapToItem(dock, inner.x, inner.y, inner.width, inner.height)
+                    verify(r.x >= -0.5 && r.y >= -0.5 && r.x + r.width <= dock.width + 0.5 && r.y + r.height <= dock.height + 0.5,
+                           "kind " + kind + (zoomed ? " zoomed " : " at rest ") + r + " of " + dock.width + "x" + dock.height)
+                }
+            }
+        }
+
+        // Without a shadow the surface ends where the icon's bounce does.
+        function test_bounceKeepsDecorationsOnTheSurface_data() {
+            return dockEdges().concat(dockEdges().map(row => ({ tag: row.tag + "-launch", edge: row.edge, launch: true })))
+        }
+        function test_bounceKeepsDecorationsOnTheSurface(data) {
+            DockView.edge = data.edge
+            DockView.floatingPadding = 0
+            const zoom = 8
+            const depth = DockView.surfaceHeight(96, 8, zoom, 36, 0)
+            root.width = data.edge > 1 ? depth : 1200
+            root.height = data.edge > 1 ? 1200 : depth
+            Object.assign(DockSettings, { iconSize: 96, maxZoomFactor: zoom, floating: false, previewEnabled: false, attentionAnimation: data.launch ? 0 : 1 })
+            // The corners away from the screen edge.
+            const slots = [[Decoration.BottomLeft, Decoration.BottomRight], [Decoration.TopLeft, Decoration.TopRight],
+                           [Decoration.TopRight, Decoration.BottomRight], [Decoration.TopLeft, Decoration.BottomLeft]][data.edge]
+            Decorations.status.slot = slots[0]
+            Decorations.badge.slot = slots[1]
+            addTasks(["A"])
+            const dock = makeDock(1)
+            const item = items(dock)[0]
+            NotificationTracker.setSniMetadata("a", { overlayIconName: "mail-unread" })
+            NotificationTracker.setUnread("a", 8)
+            const layer = T.findFirst(item, o => o.decorationRect !== undefined)
+            const kinds = [Decoration.Badge, Decoration.Status]
+            for (const kind of kinds) tryVerify(() => layer.decorationRect(kind) !== null, 1000, "kind " + kind)
+            hoverItem(item)
+            tryVerify(() => item.currentScale > zoom - 0.01, 3000, "not magnified")
+            if (data.launch) item.manualLaunching = true
+            else item._animationActive = true
+            const lift = () => Math.abs(layer.liftX + layer.liftY)
+            let highest = 0
+            for (let i = 0; i < 80; ++i) {
+                wait(8)
+                highest = Math.max(highest, lift())
+                for (const kind of kinds) {
+                    const inner = layer.decorationRect(kind)
+                    const r = layer.mapToItem(dock, inner.x, inner.y, inner.width, inner.height)
+                    verify(r.x >= -0.5 && r.y >= -0.5 && r.x + r.width <= dock.width + 0.5 && r.y + r.height <= dock.height + 0.5,
+                           "kind " + kind + " at lift " + lift() + ": " + r + " of " + dock.width + "x" + dock.height)
+                }
+            }
+            verify(highest > (data.launch ? 7 : 13), "bounced only by " + highest)
+            item.manualLaunching = false
+            item._animationActive = false
+        }
+
+        function test_heldSpeakerBadgeDragsNothing() {
+            addTasks(["A", "B", "C"])
+            const dock = makeDock(3)
+            const item = items(dock)[1]
+            const badge = T.findFirst(item, o => o.objectName === "audioBadge")
+            DockModel.media.setIndicator(1, 1)
+            tryCompare(badge, "opacity", 1)
+            hoverItem(item)
+            tryCompare(item, "currentScale", DockSettings.maxZoomFactor)
+            const onBadge = () => badge.mapToItem(stage, badge.width / 2, badge.height / 2)
+            for (let i = 0; i < 3; ++i) {
+                mouseMove(stage, onBadge().x, onBadge().y)
+                wait(20)
+            }
+            const p = onBadge()
+            mousePress(stage, p.x, p.y, Qt.LeftButton)
+            wait(400)
+            for (let i = 1; i <= 8; ++i) {
+                mouseMove(stage, p.x + i * 10, p.y)
+                wait(20)
+            }
+            verify(items(dock).every(it => !it.isDragSource))
+            mouseRelease(stage, p.x + 80, p.y, Qt.LeftButton)
+            compare(DockActions.callsTo("moveTask").length, 0)
+        }
+
+        // --- Background players (rows behind the tasks) ---
+
+        function addBackgroundPlayer(name) {
+            const launcher = "applications:" + name + ".desktop"
+            const row = DockModel.tasksModel.addTask({ display: name, IsWindow: false, IsBackground: true, LauncherUrl: launcher })
+            DockModel.media.withMedia = DockModel.media.withMedia.concat([launcher])
+            return row
+        }
+
+        function test_hoverShowsMediaWithoutAWindow_data() {
+            return [
+                { tag: "background", background: true, controls: true, preview: true },
+                { tag: "pinned", background: false, controls: true, preview: true },
+                { tag: "controls-off", background: true, controls: false, preview: false },
+            ]
+        }
+
+        function test_hoverShowsMediaWithoutAWindow(data) {
+            DockSettings.previewMediaControls = data.controls
+            addTasks(["A"])
+            const row = addBackgroundPlayer("music")
+            DockModel.tasksModel.setTaskData(row, "IsBackground", data.background)
+            const dock = makeDock(2)
+            hoverItem(items(dock)[1])
+            if (data.preview) {
+                tryCompare(PreviewController, "visible", true, 2000)
+                compare(PreviewController.parentIndex, 1)
+            } else {
+                tryCompare(dockTooltip(dock), "visible", true, 2000)
+                verify(!PreviewController.visible)
+            }
+        }
+
+        function test_backgroundPlayerIsNotDragged() {
+            addTasks(["A", "B"])
+            addBackgroundPlayer("music")
+            const dock = makeDock(3)
+            const p = hoverItem(items(dock)[2])
+            mousePress(stage, p.x, p.y, Qt.LeftButton)
+            wait(400)
+            for (let i = 1; i <= 8; ++i) {
+                mouseMove(stage, p.x - i * 12, p.y)
+                wait(20)
+            }
+            verify(items(dock).every(it => !it.isDragSource))
+            mouseRelease(stage, p.x - 96, p.y, Qt.LeftButton)
+            compare(DockActions.callsTo("moveTask").length, 0)
+            compare(DockActions.callsTo("activate").length, 0) // released on another item
+
+            // Nor is it a place to drop a task or a file.
+            dock._dragItem = items(dock)[0]
+            compare(dock.computeDropIndex(stage.width), 1)
+            dock._dragItem = null
+        }
+
+        function test_heldBackgroundPlayerOpensItsMenu() {
+            addTasks(["A"])
+            addBackgroundPlayer("music")
+            const dock = makeDock(2)
+            const p = hoverItem(items(dock)[1])
+            mousePress(stage, p.x, p.y, Qt.LeftButton)
+            tryVerify(() => DockContextMenu.callsTo("showForTask").length === 1, 3000)
+            compare(DockContextMenu.callsTo("showForTask")[0].args, [1])
+            mouseRelease(stage, p.x, p.y, Qt.LeftButton)
+            compare(DockActions.callsTo("activate").length, 0)
+        }
+
+        // Trash is last behind the players, or among the tasks in front of them.
+        function test_trashDragPassesBackgroundPlayers_data() {
+            return [
+                { tag: "last", trash: 3, targets: [0, 1, 3, 3], task: [0, 1, 1, 3] },
+                { tag: "among the tasks", trash: 1, targets: [0, 1, 3, 3], task: [0, 1, 2, 2] },
+            ]
+        }
+        function test_trashDragPassesBackgroundPlayers(data) {
+            addTasks(["A", "B"])
+            addBackgroundPlayer("music")
+            DockModel.showTrash(data.trash)
+            const dock = makeDock(4)
+            const its = items(dock)
+            compare(its.map(it => it.displayName), data.trash === 3 ? ["A", "B", "music", "Trash"] : ["A", "Trash", "B", "music"])
+            const rest = its.map(it => it.mapToItem(dock, it.width / 2, 0).x)
+            dock._dragItem = its[data.trash]
+            compare(rest.map(x => dock.computeDropIndex(x)), data.targets)
+            // A task goes to either side of Trash, never among the players.
+            dock._dragItem = its[0]
+            compare(rest.map(x => dock.computeDropIndex(x)), data.task)
+            dock._dragItem = null
+        }
+
+        // Rows shift while Trash or the app menu button is selected.
+        function test_keyboardSelectionStaysOnTrashAndMenuButton() {
+            DockSettings.appMenuEnabled = true
+            DockSettings.appMenuPosition = 0
+            addTasks(["A"])
+            DockModel.showTrash(1)
+            const dock = makeDock(2)
+            dock.startKeyboardNavigation()
+            keyClick(Qt.Key_Right)
+            compare(dock.hoveredName, "Trash")
+            DockModel.items.setProperty(0, "display", "A changed")
+            wait(100)
+            compare(dock.hoveredIndex, 1)
+            compare(dock.hoveredName, "Trash")
+            verify(dock._zoomActive)
+
+            keyClick(Qt.Key_Left)
+            keyClick(Qt.Key_Left)
+            verify(dock.appMenuHovered)
+            DockModel.items.setProperty(0, "display", "A again")
+            wait(100)
+            verify(dock.appMenuHovered)
+            verify(dock._zoomActive)
+            compare(dock.hoveredName, "App Menu")
+        }
+
+        function test_clickOnBackgroundPlayerCountsForThePressedOne() {
+            addTasks(["A"])
+            addBackgroundPlayer("music")
+            const dock = makeDock(2)
+            let p = hoverItem(items(dock)[1])
+            mouseClick(stage, p.x, p.y, Qt.LeftButton)
+            compare(DockActions.callsTo("activate").length, 1)
+            compare(DockActions.callsTo("activate")[0].args, [1])
+
+            mousePress(stage, p.x, p.y, Qt.LeftButton)
+            DockModel.tasksModel.setTaskData(1, "LauncherUrl", "applications:evil.desktop")
+            mouseRelease(stage, p.x, p.y, Qt.LeftButton)
+            compare(DockActions.callsTo("activate").length, 1)
+        }
+
+        // Items come and go and the dock recentres: an open popup follows.
+        function test_previewFollowsItsItemAfterALayoutChange_data() { return dockEdges() }
+        function test_previewFollowsItsItemAfterALayoutChange(data) {
+            DockView.edge = data.edge
+            root.height = 800
+            addTasks(["A", "B"])
+            const dock = makeDock(2)
+            const vertical = data.edge > 1
+            dock.startKeyboardNavigation()
+            keyClick([Qt.Key_Down, Qt.Key_Up, Qt.Key_Right, Qt.Key_Left][data.edge])
+            verify(PreviewController.visible)
+            const before = PreviewController.callsTo("showPreview")[0].args[1]
+            addBackgroundPlayer("music")
+            const expected = () => {
+                const item = items(dock)[0]
+                const centre = item.mapToGlobal(item.width / 2, item.height / 2)
+                return vertical ? centre.y - item.height / 2 : centre.x - item.width / 2
+            }
+            tryVerify(() => {
+                const moves = PreviewController.callsTo("movePreview")
+                return moves.length > 0 && Math.abs(moves[moves.length - 1].args[0] - expected()) < 1
+            }, 2000)
+            verify(Math.abs(expected() - before) > 10)
+        }
+
+        // The popup stays where it is put: it must go by where the icon will
+        // be, not by where a running zoom or cursor animation shows it.
+        function previewOffset(dock, index, call) {
+            const item = items(dock)[index]
+            const vertical = DockView.isVertical
+            const centre = item.mapToGlobal(item.width / 2, item.height / 2)
+            const args = call.args.slice(-2)
+            return args[0] + args[1] / 2 - (vertical ? centre.y : centre.x)
+        }
+        function settle(dock, index) {
+            tryCompare(items(dock)[index], "currentScale", DockSettings.maxZoomFactor)
+            let last = NaN
+            tryVerify(() => {
+                const offset = items(dock)[index].currentOffset
+                const still = offset === last
+                last = offset
+                wait(60)
+                return still
+            })
+        }
+
+        function test_previewOpenedDuringTheZoomIsOnItsIcon_data() { return dockEdges() }
+        function test_previewOpenedDuringTheZoomIsOnItsIcon(data) {
+            DockView.edge = data.edge
+            root.height = 800
+            addTasks(["A", "B", "C", "D"])
+            const dock = makeDock(4)
+            const next = data.edge > 1 ? Qt.Key_Down : Qt.Key_Right
+            dock.startKeyboardNavigation()
+            settle(dock, 0) // full zoom; only the cursor travels now
+            keyClick(next)
+            keyClick(next)
+            keyClick(next)
+            keyClick([Qt.Key_Down, Qt.Key_Up, Qt.Key_Right, Qt.Key_Left][data.edge])
+            verify(PreviewController.visible)
+            settle(dock, 3)
+            fuzzyCompare(previewOffset(dock, 3, PreviewController.callsTo("showPreview")[0]), 0, 0.5)
+        }
+
+        // An item that has just arrived is not in its slot yet: the popup
+        // follows it there while the keyboard cursor is still travelling.
+        function test_previewOfANewItemEndsOnItsIcon_data() { return dockEdges() }
+        function test_previewOfANewItemEndsOnItsIcon(data) {
+            DockView.edge = data.edge
+            root.height = 800
+            const dock = makeDock(0)
+            addTasks(["A"])
+            tryVerify(() => items(dock).length === 1)
+            dock.startKeyboardNavigation()
+            keyClick([Qt.Key_Down, Qt.Key_Up, Qt.Key_Right, Qt.Key_Left][data.edge])
+            verify(PreviewController.visible)
+            settle(dock, 0)
+            const calls = PreviewController.callsTo("showPreview").concat(PreviewController.callsTo("movePreview"))
+            fuzzyCompare(previewOffset(dock, 0, calls[calls.length - 1]), 0, 0.5)
+        }
+
+        function test_zoomDoesNotMoveThePreview() {
+            addTasks(["A", "B"])
+            const dock = makeDock(2)
+            const p = hoverItem(items(dock)[0])
+            tryCompare(PreviewController, "visible", true)
+            for (let i = 1; i <= 8; ++i) {
+                mouseMove(stage, p.x + i, p.y)
+                wait(20)
+            }
+            wait(200)
+            compare(PreviewController.callsTo("movePreview").length, 0)
+        }
+
+        function test_keyboardReachesBackgroundPlayer() {
+            addTasks(["A"])
+            addBackgroundPlayer("music")
+            const dock = makeDock(2)
+            dock.startKeyboardNavigation()
+            keyClick(Qt.Key_Right)
+            compare(dock.hoveredIndex, 1)
+            PreviewController.thumbnailCount = 0
+            keyClick(Qt.Key_Up)
+            verify(PreviewController.previewKeyboardActive)
+            keyClick(Qt.Key_Return)
+            compare(PreviewController.callsTo("activatePreviewThumbnail").length, 0)
+            compare(DockActions.callsTo("activate")[0].args, [1])
+        }
+
+        function test_mediaKeysInThePreview() {
+            addTasks(["A"])
+            let dock = makeDock(1)
+            dock.startKeyboardNavigation()
+            keyClick(Qt.Key_Up)
+            verify(PreviewController.previewKeyboardActive)
+            Object.assign(PreviewController.media, { hasPlayer: true, hasAudio: true, volume: 98 })
+            keyClick(Qt.Key_Space)
+            keyClick(Qt.Key_L)
+            keyClick(Qt.Key_Plus)
+            keyClick(Qt.Key_M)
+            const calls = PreviewController.calls.filter(c => c.name.startsWith("media."))
+            compare(calls.map(c => c.name), ["media.playPause", "media.seekBy", "media.adjustVolume", "media.toggleMute"])
+            compare(calls[1].args, [10])
+            compare(calls[2].args, [5])
+        }
+
+        function test_playAndPauseKeysAskForTheirState_data() {
+            return [
+                { tag: "play while paused", key: Qt.Key_MediaPlay, playing: false, calls: ["media.play"] },
+                { tag: "play while playing", key: Qt.Key_MediaPlay, playing: true, calls: [] },
+                { tag: "pause while playing", key: Qt.Key_MediaPause, playing: true, calls: ["media.pause"] },
+                { tag: "pause while paused", key: Qt.Key_MediaPause, playing: false, calls: [] },
+                { tag: "toggle", key: Qt.Key_MediaTogglePlayPause, playing: true, calls: ["media.playPause"] },
+            ]
+        }
+
+        function test_playAndPauseKeysAskForTheirState(data) {
+            addTasks(["A"])
+            let dock = makeDock(1)
+            dock.startKeyboardNavigation()
+            keyClick(Qt.Key_Up)
+            verify(PreviewController.previewKeyboardActive)
+            Object.assign(PreviewController.media, { hasPlayer: true, playing: data.playing })
+            keyClick(data.key)
+            compare(PreviewController.calls.filter(c => c.name.startsWith("media.")).map(c => c.name), data.calls)
         }
 
         // --- Context menu hover hold ---
@@ -1174,7 +2549,7 @@ Item {
             DockContextMenu.open = false
             tryCompare(s.dock, "hoveredIndex", -1)
             verify(!s.dock._zoomActive)
-            compare(s.panel.mouseX, -1)
+            verify(!s.panel.pointerInZone)
             for (let it of s.its) tryCompare(it, "currentScale", 1.0)
             compare(DockVisibility.hovered, false)
         }
@@ -1733,16 +3108,16 @@ Item {
             verify(outside.x >= 0 && outside.x < stage.width
                 && outside.y >= 0 && outside.y < stage.height)
             mouseMove(stage, outside.x, outside.y, -1, Qt.LeftButton)
-            tryCompare(item, "isDragSource", false, 2000)
+            compare(dock._dragActive, true, "leaving the dock ended the drag")
             verify(!PreviewController.visible)
             verify(!dockTooltip(dock).visible)
 
             // The same held-button sequence returns to the icon and releases.
-            // It is still a cancelled drag, not a fresh explicit-preview click.
+            // It is still a drag, not a fresh explicit-preview click.
             let reentry = centerOf(item)
             mouseMove(stage, reentry.x, reentry.y, -1, Qt.LeftButton)
             mouseRelease(stage, reentry.x, reentry.y, Qt.LeftButton)
-            verify(!item.isDragSource)
+            tryCompare(item, "isDragSource", false, 2000)
             compare(PreviewController.visible, false)
             verify(!dockTooltip(dock).visible)
 
@@ -1935,11 +3310,85 @@ Item {
             compare(dock.computeDropIndex(-1000), 0)
             compare(dock.computeDropIndex(100000), 3)
         }
-        function test_separatedDragIndicatorUsesRunningRestSlots_data() {
-            return dockEdges()
+        // Trash is an item between the tasks: zones, drag targets and previews
+        // must not take it for a task.
+        function test_trashItem() {
+            DockSettings.separateLaunchers = true
+            DockSettings.previewEnabled = true
+            addTasks(["A", "B"], { IsLauncher: true, IsWindow: false })
+            addTasks(["C", "D"])
+            DockModel.pinnedTaskCount = 2
+            DockModel.showTrash(1)
+            let dock = makeDock(5)
+            let its = items(dock)
+            compare(its.map(it => it.displayName), ["A", "Trash", "B", "C", "D"])
+            compare(dock.taskZoneBoundary, 3)
+            verify(its[1].isTrash)
+            compare(its[1].accessibleDescription, "Empty")
+            DockModel.trash.empty = false
+            compare(its[1].accessibleDescription, "Contains items")
+
+            const rest = its.map(it => it.mapToItem(dock, it.width / 2, 0).x)
+            const at = i => rest[i]
+            // A pinned task may cross Trash in its zone, a running one may not.
+            dock._dragItem = its[0]
+            compare(dock.computeDropIndex(at(1)), 1)
+            compare(dock.computeDropIndex(at(4)), 2)
+            dock._dragItem = its[4]
+            compare(dock.computeDropIndex(at(1)), 3)
+            // Trash itself goes anywhere.
+            dock._dragItem = its[1]
+            compare(dock.computeDropIndex(at(4)), 4)
+            dock._dragItem = null
+
+            hoverItem(its[1])
+            tryCompare(dock, "hoveredName", "Trash")
+            tryVerify(() => dockTooltip(dock).visible)
+            compare(PreviewController.callsTo("showPreview").length, 0)
         }
 
-        function test_separatedDragIndicatorUsesRunningRestSlots(data) {
+        function test_tooltipHidesWhenRowsDisappearUnderIt() {
+            addTasks(["A", "B"], { IsWindow: false })
+            let dock = makeDock(2)
+            hoverItem(items(dock)[1])
+            tryVerify(() => dockTooltip(dock).visible)
+            DockModel.tasksModel.removeTask(0)
+            verify(!dockTooltip(dock).visible)
+        }
+
+        function test_trashBoundaryAtTheEnd() {
+            DockSettings.separateLaunchers = true
+            addTasks(["A", "B"], { IsLauncher: true, IsWindow: false })
+            DockModel.pinnedTaskCount = 2
+            DockModel.showTrash(2)
+            let dock = makeDock(3)
+            // No running app: nothing to separate from Trash.
+            compare(dock.taskZoneBoundary, -1)
+            addTasks(["C"])
+            DockModel.showTrash(3)
+            tryCompare(dock, "taskZoneBoundary", 2)
+        }
+
+        function ghostOf(dock) {
+            return T.findFirst(dock, o => o.objectName === "dragGhostInDock")
+        }
+
+        // Press an item and move just past the drag distance, without holding.
+        function pickUp(dock, item) {
+            let c = centerOf(item)
+            let from = Qt.point(Math.round(c.x), Math.round(c.y))
+            mouseMove(stage, from.x, from.y)
+            tryCompare(dock, "hoveredIndex", item.index)
+            mousePress(stage, from.x, from.y, Qt.LeftButton)
+            let distance = Application.styleHints.startDragDistance
+            mouseMove(stage, from.x + (DockView.isVertical ? 0 : distance),
+                      from.y + (DockView.isVertical ? distance : 0), -1, Qt.LeftButton)
+            compare(item.isDragSource, true, "moving the pressed icon did not pick it up")
+            return from
+        }
+
+        function test_dragOpensGapInOwnSection_data() { return dockEdges() }
+        function test_dragOpensGapInOwnSection(data) {
             DockView.edge = data.edge
             DockSettings.iconSize = 32
             DockSettings.iconSpacing = 7
@@ -1949,52 +3398,193 @@ Item {
             addSeparatedTasks()
             let dock = makeDock(4)
             let its = items(dock)
-            for (let direction of [{ from: 2, to: 3 }, { from: 3, to: 2 }]) {
-                // The last drag ended at the next source without updating
-                // hover. Leave the dock first so re-entry delivers a genuine
-                // motion event instead of repeating an identical cursor point.
+            tryCompare(its[2], "restOffset", dock.taskZoneGap)
+            let rest = its.map(it => primaryNear(drawnBounds(it)))
+            // Over the last pinned app, the gap stays in the running section.
+            for (let c of [{ from: 2, over: 3, gap: 3 }, { from: 3, over: 1, gap: 2 }]) {
                 mouseMove(stage, stage.width / 2, stage.height / 2)
                 tryCompare(dock, "hoveredIndex", -1)
-                let source = its[direction.from]
-                tryCompare(source, "currentScale", 1)
-                tryCompare(source, "currentOffset", 0)
-                let sourceCenter = centerOf(source)
-                let targetCenter = centerOf(its[direction.to])
-                let from = Qt.point(Math.round(sourceCenter.x), Math.round(sourceCenter.y))
-                let to = Qt.point(Math.round(targetCenter.x), Math.round(targetCenter.y))
-                mouseMove(stage, from.x, from.y)
-                tryCompare(dock, "hoveredIndex", direction.from)
-                mousePress(stage, from.x, from.y, Qt.LeftButton)
-                // Wait until the real press-hold gesture is armed before
-                // moving beyond its 10 px threshold; a fixed delay is not
-                // guaranteed to include the timer completion.
-                tryCompare(dock, "_dragPending", true, 2000,
-                           "hold gesture did not arm before pointer move")
-                mouseMove(stage, from.x + (DockView.isVertical ? 0 : 12),
-                          from.y + (DockView.isVertical ? 12 : 0), -1, Qt.LeftButton)
-                tryCompare(source, "isDragSource", true)
+                let to = centerOf(its[c.over])
+                pickUp(dock, its[c.from])
                 mouseMove(stage, to.x, to.y, -1, Qt.LeftButton)
-                let indicator = null
+
+                let neighbour = its[c.gap]
+                tryVerify(() => Math.abs(primaryNear(drawnBounds(neighbour)) - rest[c.from]) < 1e-6, 2000,
+                          "the neighbour did not make room")
+                for (let i of [0, 1])
+                    fuzzyCompare(primaryNear(drawnBounds(its[i])), rest[i], 1e-6)
+
+                // The icon follows the pointer where it was grabbed.
+                let ghost = ghostOf(dock)
+                compare(ghost.visible, true)
                 tryVerify(() => {
-                    indicator = T.findFirst(dock, o => o.visible && o.color !== undefined
-                        && primaryExtent(o) === 2
-                        && (DockView.isVertical ? o.width : o.height) === DockSettings.iconSize)
-                    return indicator !== null
-                }, 2000, "real running-zone drag did not draw an insertion indicator")
-                let targetBounds = drawnBounds(its[direction.to], dock)
-                let marker = drawnBounds(indicator, dock)
-                let expected = direction.to > direction.from
-                    ? primaryNear(targetBounds) + primaryExtent(targetBounds) + DockSettings.iconSpacing / 2
-                    : primaryNear(targetBounds) - DockSettings.iconSpacing / 2
-                fuzzyCompare(primaryNear(marker) + primaryExtent(marker) / 2, expected, 1e-6)
+                    let g = drawnBounds(ghost)
+                    let along = DockView.isVertical ? to.y : to.x
+                    return Math.abs(primaryNear(g) + primaryExtent(g) / 2 - along) <= 1
+                }, 2000, "the icon does not follow the pointer")
+
                 dock.forceActiveFocus()
                 keyClick(Qt.Key_Escape)
-                tryCompare(source, "isDragSource", false)
+                tryVerify(() => its.every((it, i) => Math.abs(primaryNear(drawnBounds(it)) - rest[i]) < 1e-6),
+                          2000, "the gap did not close after Escape")
+                tryCompare(its[c.from], "isDragSource", false)
+                tryCompare(ghost, "visible", false)
                 mouseRelease(stage, to.x, to.y, Qt.LeftButton)
-                verify(!indicator.visible)
+                compare(DockActions.callsTo("moveTask").length, 0)
             }
         }
 
+        function test_dropMovesTaskToGap() {
+            DockSettings.previewEnabled = false
+            addTasks(["A", "B", "C", "D"])
+            let dock = makeDock(4)
+            let its = items(dock)
+            let to = centerOf(its[2])
+            pickUp(dock, its[0])
+            mouseMove(stage, to.x, to.y, -1, Qt.LeftButton)
+            mouseRelease(stage, to.x, to.y, Qt.LeftButton)
+            compare(DockActions.callsTo("moveTask").map(c => c.args), [[0, 2]])
+            compare(DockActions.callsTo("activate").length, 0)
+            compare(DockVisibility.dragActive, false)
+        }
+
+        function test_dragOutRemovesOnlyAfterPause_data() {
+            return [
+                { tag: "let go at once", pause: false, running: false, removed: 0 },
+                { tag: "pinned", pause: true, running: false, removed: 1 },
+                { tag: "pinned and running", pause: true, running: true, removed: 1 },
+                { tag: "quits while flying back", pause: true, running: true, quits: true, removed: 1 },
+            ]
+        }
+        function test_dragOutRemovesOnlyAfterPause(data) {
+            DockSettings.iconSize = 32
+            DockSettings.previewEnabled = false
+            for (let name of ["A", "B", "C"])
+                addTasks([name], { IsLauncher: true, IsWindow: data.running, LauncherUrl: "applications:" + name })
+            let dock = makeDock(3)
+            let its = items(dock)
+            let from = pickUp(dock, its[1])
+            mouseMove(stage, from.x, 20, -1, Qt.LeftButton)
+            compare(DockActions.callsTo("removeLauncher").length, 0)
+            if (data.pause) {
+                let label = T.findFirst(ghostOf(dock), o => o.objectName === "dragRemoveLabel")
+                tryCompare(label, "visible", true, 2000)
+                compare(DockActions.callsTo("removeLauncher").length, 0)
+            }
+            mouseRelease(stage, from.x, 20, Qt.LeftButton)
+            if (data.quits) {
+                compare(DockActions.callsTo("removeLauncher").length, 0)
+                DockModel.tasksModel.removeTask(1)
+            }
+            tryVerify(() => !ghostOf(dock).visible, 2000)
+            compare(DockActions.callsTo("removeLauncher").map(c => String(c.args[0])),
+                    data.removed ? ["applications:B"] : [])
+            if (!data.quits) tryCompare(its[1], "isDragSource", false)
+        }
+
+        function test_heldPressOpensMenu() {
+            DockSettings.previewEnabled = false
+            addTasks(["A", "B"])
+            let dock = makeDock(2)
+            let c = hoverItem(items(dock)[1])
+            tryCompare(dock, "hoveredIndex", 1)
+            mousePress(stage, c.x, c.y, Qt.LeftButton)
+            tryVerify(() => DockContextMenu.callsTo("showForTask").length === 1,
+                      Application.styleHints.mousePressAndHoldInterval + 2000)
+            compare(DockContextMenu.callsTo("showForTask")[0].args, [1])
+            mouseRelease(stage, c.x, c.y, Qt.LeftButton)
+            compare(DockActions.callsTo("activate").length, 0)
+            // The next press is a fresh click.
+            mouseClick(stage, c.x, c.y, Qt.LeftButton)
+            compare(DockActions.callsTo("activate").length, 1)
+        }
+
+        // Drags @p item onto @p onto without letting go. Returns the pointer.
+        function startDrag(dock, item, onto) {
+            let to = centerOf(onto)
+            pickUp(dock, item)
+            mouseMove(stage, to.x, to.y, -1, Qt.LeftButton)
+            return to
+        }
+
+        // Trash can change sides: the separator makes way like the icons do.
+        function test_trashDragMovesSeparator_data() {
+            return [
+                { tag: "to the running apps", trash: 1, over: 3, before: "B", after: "C", gapBefore: false },
+                { tag: "to the pinned apps", trash: 4, over: 2, before: "B", after: "C", gapBefore: true },
+            ]
+        }
+        function test_trashDragMovesSeparator(data) {
+            DockSettings.separateLaunchers = true
+            DockSettings.previewEnabled = false
+            DockSettings.maxZoomFactor = 1
+            addTasks(["A", "B"], { IsLauncher: true, IsWindow: false })
+            addTasks(["C", "D"])
+            DockModel.pinnedTaskCount = 2
+            DockModel.showTrash(data.trash)
+            let dock = makeDock(5)
+            let its = items(dock)
+            let to = startDrag(dock, its[data.trash], its[data.over])
+            let separator = T.findFirst(dock, o => o.objectName === "taskZonesSeparator")
+            let bounds = name => drawnBounds(its.find(it => it.displayName === name), dock)
+            tryVerify(() => {
+                let line = drawnBounds(separator, dock)
+                let left = bounds(data.before).x + DockSettings.iconSize
+                    + (data.gapBefore ? DockSettings.iconSize : 0)
+                return line.x >= left && line.x + line.width <= bounds(data.after).x
+            }, 2000, "the separator is not between the sections")
+            mouseRelease(stage, to.x, to.y, Qt.LeftButton)
+            compare(DockActions.callsTo("moveTask").map(c => c.args), [[data.trash, data.over]])
+        }
+
+        function setUpDrag() {
+            DockSettings.previewEnabled = false
+            DockSettings.maxZoomFactor = 1
+            addTasks(["A", "B", "C", "D"], { IsLauncher: true, IsWindow: false })
+            return makeDock(4)
+        }
+
+        function test_dragFollowsItsItem() {
+            let dock = setUpDrag()
+            let its = items(dock)
+            startDrag(dock, its[1], its[3])
+            compare(DockModel.rowHolds, 1)
+            DockModel.tasksModel.removeTask(0)
+            verify(its[1].isDragSource)
+            // The layout moved with the row that went away.
+            tryVerify(() => items(dock).length === 3)
+            let to = centerOf(its[3])
+            mouseMove(stage, to.x, to.y, -1, Qt.LeftButton)
+            mouseRelease(stage, to.x, to.y, Qt.LeftButton)
+            compare(DockActions.callsTo("moveTask").map(c => c.args), [[0, 2]])
+            compare(DockModel.rowHolds, 0)
+        }
+
+        function test_dragEndsWithItsItem_data() {
+            return [{ tag: "released", out: false }, { tag: "dragged out", out: true }]
+        }
+        function test_dragEndsWithItsItem(data) {
+            let dock = setUpDrag()
+            let its = items(dock)
+            let to = startDrag(dock, its[1], its[3])
+            DockModel.tasksModel.removeTask(1)
+            compare(dock._dragActive, false)
+            compare(DockModel.rowHolds, 0)
+            compare(DockVisibility.dragActive, false)
+            if (data.out) dock._pointerLeft()
+            mouseRelease(stage, to.x, to.y, Qt.LeftButton)
+            compare(DockActions.calls, [], "the release acted on another app")
+        }
+
+        // A repair that waited for the drop moves rows before the drop counts.
+        function test_dropCountsAfterWaitingRepair() {
+            let dock = setUpDrag()
+            let its = items(dock)
+            let to = startDrag(dock, its[1], its[3])
+            DockModel.onSettle = () => DockModel.tasksModel.removeTask(0)
+            mouseRelease(stage, to.x, to.y, Qt.LeftButton)
+            compare(DockActions.callsTo("moveTask").map(c => c.args), [[0, 2]])
+        }
 
         function test_isDesktopFileUrl_data() {
             return [
@@ -2097,6 +3687,339 @@ Item {
             keyClick(Qt.Key_Up)
             compare(PreviewController.visible, false)
             compare(PreviewController.previewKeyboardActive, false)
+        }
+
+        // --- App menu button ---
+
+        function menuButton(dock) {
+            return dock.appMenuButton
+        }
+
+        function menuPositions() {
+            let rows = []
+            for (let edge of dockEdges()) {
+                rows.push({ tag: edge.tag + "-start", edge: edge.edge, position: 0 })
+                rows.push({ tag: edge.tag + "-end", edge: edge.edge, position: 1 })
+            }
+            return rows
+        }
+
+        function test_appMenuButtonIsOffByDefault() {
+            addTasks(["A"])
+            compare(menuButton(makeDock(1)), null)
+        }
+
+        function test_appMenuButtonTakesOneSlot_data() { return menuPositions() }
+        function test_appMenuButtonTakesOneSlot(data) {
+            DockView.edge = data.edge
+            DockSettings.appMenuEnabled = true
+            DockSettings.appMenuPosition = data.position
+            addTasks(["A", "B"])
+            let dock = makeDock(2)
+            let its = items(dock)
+            let pitch = DockSettings.iconSize + DockSettings.iconSpacing
+            let near = primaryNear(drawnBounds(menuButton(dock)))
+            let first = primaryNear(drawnBounds(its[0]))
+            fuzzyCompare(near - first, data.position === 0 ? -pitch : 2 * pitch, 1e-6)
+            compare(primaryNear(drawnBounds(its[1])) - first, pitch)
+            // Task indices do not count the button.
+            compare(its.map(i => i.index), [0, 1])
+        }
+
+        function test_appMenuButtonZoomsWithItsNeighbours_data() { return menuPositions() }
+        function test_appMenuButtonZoomsWithItsNeighbours(data) {
+            DockView.edge = data.edge
+            DockSettings.appMenuEnabled = true
+            DockSettings.appMenuPosition = data.position
+            DockSettings.zoomAnimationPreset = 3 // Instant
+            root.height = 800 // room to grow on vertical docks
+            addSeparatedTasks()
+            DockSettings.separateLaunchers = true
+            let dock = makeDock(4)
+            let its = items(dock)
+            let button = menuButton(dock)
+            let entries = data.position === 0 ? [button].concat(its) : its.concat([button])
+            hoverItem(button)
+            tryCompare(dock, "appMenuHovered", true)
+            compare(dock.hoveredIndex, -1)
+            tryVerify(() => button.currentScale > 1.5)
+            // The magnified entries still touch at the normal spacing, except
+            // around the pinned/running separator.
+            for (let i = 0; i + 1 < entries.length; ++i) {
+                let a = drawnBounds(entries[i]), b = drawnBounds(entries[i + 1])
+                let gap = primaryNear(b) - primaryNear(a) - primaryExtent(a)
+                let separated = entries[i] === its[1]
+                fuzzyCompare(gap, DockSettings.iconSpacing + (separated ? dock.taskZoneGap : 0), 0.01)
+            }
+            // The far tasks keep their own scales.
+            verify(its[data.position === 0 ? 3 : 0].currentScale < its[data.position === 0 ? 0 : 3].currentScale)
+        }
+
+        function test_appMenuButtonClickTogglesMenuOnly() {
+            DockSettings.appMenuEnabled = true
+            addTasks(["A", "B"])
+            let dock = makeDock(2)
+            let c = hoverItem(menuButton(dock))
+            mouseClick(stage, c.x, c.y)
+            compare(AppMenu.callsTo("toggle").length, 1)
+            // The menu opens at the button's rest centre, whatever the zoom.
+            fuzzyCompare(AppMenu.callsTo("toggle")[0].args[0], c.x, 1e-6)
+            compare(DockActions.calls.length, 0)
+            for (let it of items(dock)) tryCompare(it, "currentScale", 1.0)
+
+            mouseClick(stage, c.x, c.y)
+            compare(AppMenu.open, false)
+            mouseClick(stage, c.x, c.y, Qt.MiddleButton)
+            compare(DockActions.calls.length, 0)
+            mouseClick(stage, c.x, c.y, Qt.RightButton)
+            compare(DockContextMenu.callsTo("showForDock").length, 1)
+            compare(DockContextMenu.callsTo("showForTask").length, 0)
+        }
+
+        function test_appMenuClosesWhenTheDockIsPressed_data() {
+            return [
+                { tag: "task", button: Qt.LeftButton, onTask: true },
+                { tag: "button-right", button: Qt.RightButton, onTask: false },
+            ]
+        }
+        function test_appMenuClosesWhenTheDockIsPressed(data) {
+            DockSettings.appMenuEnabled = true
+            addTasks(["A", "B"])
+            let dock = makeDock(2)
+            AppMenu.open = true
+            let c = hoverItem(data.onTask ? items(dock)[1] : menuButton(dock))
+            mouseClick(stage, c.x, c.y, data.button)
+            compare(AppMenu.open, false)
+            compare(DockActions.callsTo("activate").map(call => call.args[0]), data.onTask ? [1] : [])
+        }
+
+        function test_appMenuButtonPressNeverReachesATask_data() {
+            return [
+                { tag: "opening-quick", open: false, hold: 0 },
+                { tag: "opening-held", open: false, hold: 400 },
+                { tag: "dismissing-quick", open: true, hold: 0 },
+                { tag: "dismissing-held", open: true, hold: 400 },
+            ]
+        }
+        // Slid onto a task before the release, the press still was the button's.
+        function test_appMenuButtonPressNeverReachesATask(data) {
+            DockSettings.appMenuEnabled = true
+            addTasks(["A", "B"])
+            let dock = makeDock(2)
+            let task = centerOf(items(dock)[0])
+            let c = hoverItem(menuButton(dock))
+            AppMenu.open = data.open
+            mousePress(stage, c.x, c.y)
+            compare(AppMenu.open, !data.open)
+            mouseMove(stage, task.x, task.y)
+            wait(data.hold) // the drag hold time is 300 ms
+            mouseMove(stage, task.x + 30, task.y)
+            mouseMove(stage, task.x, task.y)
+            mouseRelease(stage, task.x, task.y)
+            compare(DockActions.calls.length, 0)
+            compare(AppMenu.open, !data.open)
+
+            // Only that press: the next click is the task's again.
+            AppMenu.open = false
+            mouseMove(stage, task.x, task.y)
+            mouseClick(stage, task.x, task.y)
+            compare(DockActions.callsTo("activate").map(call => call.args[0]), [0])
+        }
+
+        // The open menu may belong to the dock of another output.
+        function test_dockPressClosesAnotherDocksMenu() {
+            addTasks(["A"])
+            let dock = makeDock(1)
+            let c = hoverItem(items(dock)[0])
+            mouseClick(stage, c.x, c.y)
+            compare(AppMenu.callsTo("closeAny").length, 1)
+        }
+
+        function test_appMenuButtonShowsTooltip() {
+            DockSettings.appMenuEnabled = true
+            addTasks(["A"])
+            let dock = makeDock(1)
+            hoverItem(menuButton(dock))
+            tryCompare(dockTooltip(dock), "visible", true)
+            compare(dock.hoveredName, menuButton(dock).displayName)
+            hoverItem(items(dock)[0])
+            tryCompare(dock, "hoveredIndex", 0)
+            compare(dock.appMenuHovered, false)
+        }
+
+        // The preview retry is for tasks: on the button it would poll forever.
+        function test_appMenuButtonTooltipDoesNotPoll() {
+            DockSettings.appMenuEnabled = true
+            addTasks(["A"])
+            let dock = makeDock(1)
+            let polling = () => Array.from(dock.resources).filter(o => o.repeat === true && o.running)
+            hoverItem(menuButton(dock))
+            tryCompare(dockTooltip(dock), "visible", true)
+            compare(polling().length, 0)
+        }
+
+        function test_appMenuButtonLeavesItsSlotToTheTaskSlidingAway() {
+            DockSettings.appMenuEnabled = true
+            DockSettings.appMenuPosition = 1
+            addTasks(["A", "B"])
+            let dock = makeDock(2)
+            wait(0) // animations are on from the next turn
+            let first = centerOf(items(dock)[0])
+            DockSettings.appMenuPosition = 0
+            verify(menuButton(dock).appearing)
+            mouseMove(stage, first.x, first.y)
+            mouseClick(stage, first.x, first.y)
+            compare(AppMenu.callsTo("toggle").length, 0)
+            compare(DockActions.callsTo("activate").map(call => call.args[0]), [0])
+
+            // Then the slot is the button's.
+            tryCompare(menuButton(dock), "appearing", false)
+            mouseMove(stage, first.x + 1, first.y)
+            tryCompare(dock, "appMenuHovered", true)
+            mouseClick(stage, first.x + 1, first.y)
+            compare(AppMenu.callsTo("toggle").length, 1)
+        }
+
+        function test_appMenuButtonIsNoDragSource() {
+            DockSettings.appMenuEnabled = true
+            addTasks(["A", "B"])
+            let dock = makeDock(2)
+            let c = hoverItem(menuButton(dock))
+            mousePress(stage, c.x, c.y)
+            wait(400) // past the drag hold delay
+            mouseMove(stage, c.x + 60, c.y)
+            compare(dock._dragActive, false)
+            mouseRelease(stage, c.x + 60, c.y)
+            compare(DockActions.callsTo("moveTask").length, 0)
+        }
+
+        function test_appMenuButtonByKeyboard_data() {
+            return [
+                { tag: "start", position: 0, towards: Qt.Key_Left, back: Qt.Key_Right, task: 0 },
+                { tag: "end", position: 1, towards: Qt.Key_Right, back: Qt.Key_Left, task: 1 },
+            ]
+        }
+        function test_appMenuButtonByKeyboard(data) {
+            DockSettings.appMenuEnabled = true
+            DockSettings.appMenuPosition = data.position
+            addTasks(["A", "B"])
+            let dock = makeDock(2)
+            dock.startKeyboardNavigation()
+            compare(dock.hoveredIndex, 0) // starts on the first task as ever
+            for (let i = 0; i < 3; ++i) keyClick(data.towards) // clamps
+            compare(dock.hoveredIndex, -1)
+            verify(menuButton(dock).isKeyboardFocused)
+            keyClick(data.back)
+            compare(dock.hoveredIndex, data.task)
+            keyClick(data.towards)
+            keyClick(Qt.Key_Return)
+            compare(AppMenu.open, true)
+            compare(dock.keyboardNavigating, false)
+            compare(DockActions.calls.length, 0)
+        }
+
+        // TasksModel replaces rows (startup task by window) at any time.
+        function test_keyboardSelectionSurvivesAReplacedRow() {
+            DockSettings.appMenuEnabled = true
+            const url = "applications:a.desktop"
+            addTasks(["A"], { IsWindow: false, IsStartup: true, LauncherUrl: url })
+            let dock = makeDock(1)
+            dock.startKeyboardNavigation()
+            compare(dock.hoveredItem, items(dock)[0])
+            DockModel.tasksModel.removeTask(0)
+            addTasks(["A"], { LauncherUrl: url })
+            tryVerify(() => items(dock).length === 1)
+            verify(items(dock)[0].isKeyboardFocused)
+            compare(dock.hoveredItem, items(dock)[0])
+            keyClick(Qt.Key_Left)
+            verify(menuButton(dock).isKeyboardFocused)
+        }
+
+        function test_appMenuButtonReachableOnEmptyDock() {
+            DockSettings.appMenuEnabled = true
+            let dock = makeDock(0)
+            dock.startKeyboardNavigation()
+            verify(menuButton(dock).isKeyboardFocused)
+            keyClick(Qt.Key_Return)
+            compare(AppMenu.open, true)
+        }
+
+        // Trash has an item index, the button has none: with both in the dock
+        // neither may shift the other's slot, zoom, selection or drag target.
+        function test_appMenuButtonBesideTrash_data() {
+            let rows = []
+            for (let row of menuPositions())
+                for (let trash of [0, 1, 4])
+                    rows.push(Object.assign({}, row, { tag: row.tag + "-trash" + trash, trash: trash }))
+            return rows
+        }
+        function test_appMenuButtonBesideTrash(data) {
+            DockView.edge = data.edge
+            DockSettings.appMenuEnabled = true
+            DockSettings.appMenuPosition = data.position
+            DockSettings.zoomAnimationPreset = 3 // Instant
+            root.height = 800
+            addTasks(["A", "B", "C", "D"], { IsWindow: false })
+            DockModel.showTrash(data.trash)
+            let dock = makeDock(5)
+            let its = items(dock)
+            let button = menuButton(dock)
+            let names = ["A", "B", "C", "D"]
+            names.splice(data.trash, 0, "Trash")
+            compare(its.map(i => i.displayName), names)
+            compare(its.map(i => i.index), [0, 1, 2, 3, 4])
+
+            // Drag targets are item indices; the button is none.
+            let centre = item => primaryNear(drawnBounds(item)) + primaryExtent(drawnBounds(item)) / 2
+            dock._dragItem = its[data.trash]
+            for (let i = 0; i < 5; ++i)
+                compare(dock.computeDropIndex(centre(its[i])), i)
+            compare(dock.computeDropIndex(centre(button)), data.position === 0 ? 0 : 4)
+            dock._dragItem = null
+
+            // Keyboard: every entry once, clamped at the ends.
+            let vertical = data.edge > 1
+            let back = vertical ? Qt.Key_Up : Qt.Key_Left, on = vertical ? Qt.Key_Down : Qt.Key_Right
+            let entries = data.position === 0 ? [button].concat(its) : its.concat([button])
+            dock.startKeyboardNavigation()
+            for (let i = 0; i < 7; ++i) keyClick(back)
+            for (let entry of entries) {
+                compare(dock.hoveredItem, entry)
+                verify(entry.isKeyboardFocused)
+                keyClick(on)
+            }
+            compare(dock.hoveredItem, entries[5])
+            dock.endKeyboardNavigation()
+
+            // Zoom peaks on the hovered entry and keeps the spacing.
+            for (let hovered of [its[data.trash], button]) {
+                // From outside: the entries stand at rest, where the pointer aims.
+                mouseMove(stage, -1, -1)
+                tryVerify(() => entries.every(e => e.currentScale === 1))
+                hoverItem(hovered)
+                tryCompare(dock, "hoveredItem", hovered)
+                tryVerify(() => hovered.currentScale > 1.5)
+                verify(entries.every(e => e === hovered || e.currentScale < hovered.currentScale))
+                for (let i = 0; i + 1 < entries.length; ++i) {
+                    let a = drawnBounds(entries[i]), b = drawnBounds(entries[i + 1])
+                    fuzzyCompare(primaryNear(b) - primaryNear(a) - primaryExtent(a), DockSettings.iconSpacing, 0.01)
+                }
+                tryVerify(() => dockTooltip(dock).visible)
+                let tip = drawnBounds(dockTooltip(dock))
+                fuzzyCompare(primaryNear(tip) + primaryExtent(tip) / 2, centre(hovered), 1)
+            }
+        }
+
+        function test_appMenuButtonMovesLive() {
+            addTasks(["A", "B"])
+            let dock = makeDock(2)
+            DockSettings.appMenuEnabled = true
+            tryVerify(() => menuButton(dock) !== null)
+            tryVerify(() => menuButton(dock).x < items(dock)[0].x)
+            DockSettings.appMenuPosition = 1
+            tryVerify(() => menuButton(dock).x > items(dock)[1].x)
+            DockSettings.appMenuEnabled = false
+            compare(menuButton(dock), null)
         }
     }
 }

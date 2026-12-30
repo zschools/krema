@@ -92,25 +92,20 @@ private:
 
 } // namespace
 
-TEST_CASE("KremaSettings badge defaults and bounds", "[settings]")
+TEST_CASE("The panel border is off by default and its values are bounded", "[settings]")
 {
     const ScopedConfigHome home;
     KremaSettings settings;
+    CHECK_FALSE(settings.borderEnabled());
 
-    CHECK(settings.badgePosition() == 0);
-    CHECK(settings.badgeUseAccentColor());
-    CHECK(settings.badgeCustomColor() == QStringLiteral("#e93a40"));
-    CHECK(settings.badgeDisplayMode() == 0);
-
-    const auto *position = settings.findItem(QStringLiteral("BadgePosition"));
-    REQUIRE(position);
-    CHECK(position->minValue().toInt() == 0);
-    CHECK(position->maxValue().toInt() == 2);
-
-    settings.setBadgePosition(-1);
-    CHECK(settings.badgePosition() == 0);
-    settings.setBadgePosition(7);
-    CHECK(settings.badgePosition() == 2);
+    settings.setBorderWidth(0);
+    CHECK(settings.borderWidth() == 1);
+    settings.setBorderWidth(100);
+    CHECK(settings.borderWidth() == 6);
+    settings.setBorderColorSource(-1);
+    CHECK(settings.borderColorSource() == 0);
+    settings.setBorderColorSource(9);
+    CHECK(settings.borderColorSource() == 2);
 }
 
 TEST_CASE("Changing any single setting persists it across a restart", "[settings]")

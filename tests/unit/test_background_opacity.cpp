@@ -95,10 +95,10 @@ TEST_CASE("Tinted glass blur is opt-in for the Tinted style only", "[settings][b
     using krema::BackgroundStyleType;
     using krema::styleUsesBlur;
 
-    CHECK(styleUsesBlur(BackgroundStyleType::PanelInherit));
-    CHECK(styleUsesBlur(BackgroundStyleType::Acrylic));
-    CHECK_FALSE(styleUsesBlur(BackgroundStyleType::Tinted));
-    CHECK_FALSE(styleUsesBlur(BackgroundStyleType::Transparent));
+    CHECK(styleUsesBlur(BackgroundStyleType::PanelInherit, false));
+    CHECK(styleUsesBlur(BackgroundStyleType::Acrylic, false));
+    CHECK_FALSE(styleUsesBlur(BackgroundStyleType::Tinted, false));
+    CHECK_FALSE(styleUsesBlur(BackgroundStyleType::Transparent, false));
 
     // The TintedBlur switch turns Tinted into a blurred (glass) style and
     // leaves every other style exactly as before.
