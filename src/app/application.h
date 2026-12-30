@@ -14,6 +14,8 @@ class KremaSettings;
 namespace krema
 {
 
+class AttentionReveal;
+class AttentionTracker;
 class DockModel;
 class LauncherEntryTracker;
 class MultiDockManager;
@@ -42,17 +44,26 @@ public:
     /// Migrates settings written by older Krema releases. A legacy
     /// ZoomAnimationDuration key becomes the Custom zoom animation preset with
     /// that duration and an ease-out curve in both directions (unless a preset
-    /// is already stored); the legacy key is always removed and @p settings
-    /// saved. Call right after load().
+    /// is already stored); the legacy key is always removed. A Custom
+    /// animation from before ZoomFollowDelay existed gets a delay of 0, once
+    /// per configuration. The badge entries become the decoration entries, see
+    /// migrateDecorationSettings(). @p settings are saved if anything changed.
+    /// Call right after load().
     static void migrateLegacySettings(KremaSettings *settings);
 
 private:
     void registerGlobalShortcuts();
+    /// Register or withdraw the app menu's global shortcut with its button.
+    void updateAppMenuShortcut();
+    /// Creates the attention reveal and keeps it in sync with the settings.
+    void setupAttentionReveal();
 
     std::unique_ptr<KremaSettings> m_settings;
     std::unique_ptr<DockModel> m_dockModel;
     std::unique_ptr<NotificationTracker> m_notificationTracker;
     std::unique_ptr<LauncherEntryTracker> m_launcherEntryTracker;
+    std::unique_ptr<AttentionTracker> m_attentionTracker;
+    std::unique_ptr<AttentionReveal> m_attentionReveal;
     std::unique_ptr<MultiDockManager> m_dockManager;
     KActionCollection *m_actionCollection = nullptr;
 };

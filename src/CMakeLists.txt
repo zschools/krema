@@ -10,6 +10,9 @@ add_library(krema_lib STATIC
     app/application.h
 
     platform/dockplatform.h
+    platform/dragfiles.h
+    platform/dragfiles.cpp
+    platform/keyboardhandoff.cpp
     platform/dockplatformfactory.h
     platform/dockplatformfactory.cpp
     platform/kwinpanelwatcher.h
@@ -21,35 +24,66 @@ add_library(krema_lib STATIC
     platform/waylanddockplatform.h
     platform/waylanddockplatform.cpp
 
+    shell/attentionreveal.h
+    shell/attentionreveal.cpp
     shell/dockshell.h
     shell/dockshell.cpp
     shell/multidockmanager.h
     shell/multidockmanager.cpp
     shell/dockview.h
     shell/dockview.cpp
+    shell/draglayer.h
+    shell/draglayer.cpp
     shell/dockvisibilitycontroller.h
     shell/dockvisibilitycontroller.cpp
     shell/edgetrigger.h
     shell/edgetrigger.cpp
+    shell/appmenucontroller.h
+    shell/appmenucontroller.cpp
     shell/previewcontroller.h
     shell/previewcontroller.cpp
+    shell/windowhider.h
+    shell/windowhider.cpp
     shell/dockwidget.h
     shell/dockwidget.cpp
     shell/settingswindow.h
     shell/settingswindow.cpp
+    shell/settingshistory.h
+    shell/settingshistory.cpp
     shell/outputordermonitor.h
     shell/outputordermonitor.cpp
 
     config/screensettings.h
     config/screensettings.cpp
+    config/decorations.h
+    config/decorations.cpp
+    config/decorationsettings.cpp
 
     style/backgroundstyle.h
     style/backgroundstyle.cpp
+    style/systemcolors.h
+    style/systemcolors.cpp
 
+    models/attentiontracker.h
+    models/attentiontracker.cpp
     models/dockmodel.h
     models/dockmodel.cpp
+    models/dockitemsmodel.h
+    models/dockitemsmodel.cpp
+    models/backgroundapps.h
+    models/backgroundapps.cpp
+    models/appmedia.h
+    models/appmedia.cpp
+    models/mediasession.h
+    models/mediasession.cpp
+    models/mprisplayers.h
+    models/mprisplayers.cpp
     models/taskbackend.h
     models/taskbackend.cpp
+    models/trashmanager.h
+    models/trashmanager.cpp
+    models/appmenumodel.h
+    models/appmenumodel.cpp
     models/dockactions.h
     models/dockactions.cpp
     models/dockcontextmenu.h
@@ -63,10 +97,20 @@ add_library(krema_lib STATIC
     models/launcherentrytracker.h
     models/launcherentrytracker.cpp
 
+    utils/pointerglide.h
+    utils/pointerglide.cpp
     utils/zoomcalculator.h
     utils/zoomlayoutvariant.h
+    utils/offthread.h
+    utils/plaintexterrors.h
+    utils/qmlenginesingleton.h
+    utils/processinfo.h
+    utils/processinfo.cpp
+    utils/mediaowner.h
+    utils/mediaowner.cpp
     utils/surfacegeometry.h
     utils/panelinset.h
+    utils/popupplacement.h
     utils/inputregion.h
     utils/inputregion.cpp
 
@@ -112,11 +156,23 @@ target_link_libraries(krema_lib PUBLIC
     KF6::XmlGui
     KF6::Service
     KF6::KIOGui
+    KF6::KIOWidgets
+    KF6::GuiAddons
     KF6::JobWidgets
+    KF6::PulseAudioQt
     LayerShellQt::Interface
     Wayland::Client
 )
-target_link_libraries(krema_lib PRIVATE Qt6::GuiPrivate)
+target_link_libraries(krema_lib PRIVATE Qt6::GuiPrivate Qt6::WaylandClientPrivate)
+
+# qwaylanddatadevice_p.h, among others, includes a sibling header as <qtwaylandclientglobal_p.h>.
+get_target_property(_wayland_client_includes Qt6::WaylandClient INTERFACE_INCLUDE_DIRECTORIES)
+foreach(_dir IN LISTS _wayland_client_includes)
+    set(_private_dir "${_dir}/${Qt6WaylandClient_VERSION}/QtWaylandClient/private")
+    if(EXISTS "${_private_dir}/qtwaylandclientglobal_p.h")
+        set_property(SOURCE platform/dragfiles.cpp platform/keyboardhandoff.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${_private_dir}")
+    endif()
+endforeach()
 
 target_include_directories(krema_lib PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -148,6 +204,16 @@ install(
     FILES ${CMAKE_CURRENT_BINARY_DIR}/com.bhyoo.krema.autostart.desktop
     DESTINATION ${KDE_INSTALL_AUTOSTARTDIR}
 )
+
+# Restart Krema after a crash or a lost compositor connection. The generated
+# autostart unit and the app's launcher units are instances, so one drop-in
+# directory per desktop-file id covers them (see systemd/10-restart.conf).
+foreach(_krema_unit app-com.bhyoo.krema.autostart@.service app-com.bhyoo.krema@.service)
+    install(
+        FILES systemd/10-restart.conf
+        DESTINATION ${KDE_INSTALL_SYSTEMDUSERUNITDIR}/${_krema_unit}.d
+    )
+endforeach()
 
 install(
     FILES com.bhyoo.krema.metainfo.xml

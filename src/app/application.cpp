@@ -3,13 +3,18 @@
 
 #include "application.h"
 
+#include "config/decorations.h"
 #include "krema.h"
+#include "models/appmedia.h"
+#include "models/attentiontracker.h"
+#include "models/backgroundapps.h"
 #include "models/dockactions.h"
 #include "models/dockmodel.h"
 #include "models/launcherentrytracker.h"
 #include "models/notificationtracker.h"
 #include "models/taskbackend.h"
 #include "models/taskiconprovider.h"
+#include "shell/attentionreveal.h"
 #include "shell/dockshell.h"
 #include "shell/dockview.h"
 #include "shell/dockvisibilitycontroller.h"
@@ -24,6 +29,7 @@
 #include <KGlobalAccel>
 #include <KLocalizedString>
 #include <KSharedConfig>
+#include <KSignalHandler>
 
 #include <QAction>
 #include <QCoreApplication>
@@ -36,8 +42,10 @@
 #include <QtQml>
 
 #include <algorithm>
+#include <array>
+#include <csignal>
 
-Q_LOGGING_CATEGORY(lcApp, "krema.app")
+Q_LOGGING_CATEGORY(lcApp, "krema.app", QtInfoMsg)
 
 // Static library resources must be explicitly initialized.
 // Must be called from global namespace, not inside krema namespace.
@@ -132,11 +140,13 @@ void Application::connectSettingsAutoSave(KremaSettings *settings, QObject *cont
     connect(settings, &KremaSettings::IconOpacityMinimizedChanged, context, saveSettings);
     connect(settings, &KremaSettings::MaxZoomFactorChanged, context, saveSettings);
     connect(settings, &KremaSettings::ZoomStyleChanged, context, saveSettings);
+    connect(settings, &KremaSettings::ZoomSpreadFactorChanged, context, saveSettings);
     connect(settings, &KremaSettings::ZoomAnimationPresetChanged, context, saveSettings);
     connect(settings, &KremaSettings::ZoomInDurationChanged, context, saveSettings);
     connect(settings, &KremaSettings::ZoomOutDurationChanged, context, saveSettings);
     connect(settings, &KremaSettings::ZoomInEasingChanged, context, saveSettings);
     connect(settings, &KremaSettings::ZoomOutEasingChanged, context, saveSettings);
+    connect(settings, &KremaSettings::ZoomFollowDelayChanged, context, saveSettings);
     connect(settings, &KremaSettings::CornerRadiusChanged, context, saveSettings);
     connect(settings, &KremaSettings::FloatingChanged, context, saveSettings);
     connect(settings, &KremaSettings::FloatingMarginChanged, context, saveSettings);
@@ -154,6 +164,10 @@ void Application::connectSettingsAutoSave(KremaSettings *settings, QObject *cont
     connect(settings, &KremaSettings::UseCustomIndicatorColorsChanged, context, saveSettings);
     connect(settings, &KremaSettings::IndicatorActiveColorChanged, context, saveSettings);
     connect(settings, &KremaSettings::IndicatorInactiveColorChanged, context, saveSettings);
+    connect(settings, &KremaSettings::BorderEnabledChanged, context, saveSettings);
+    connect(settings, &KremaSettings::BorderWidthChanged, context, saveSettings);
+    connect(settings, &KremaSettings::BorderColorSourceChanged, context, saveSettings);
+    connect(settings, &KremaSettings::BorderColorChanged, context, saveSettings);
     connect(settings, &KremaSettings::VisibilityModeChanged, context, saveSettings);
     connect(settings, &KremaSettings::EdgeChanged, context, saveSettings);
     connect(settings, &KremaSettings::ShowDelayChanged, context, saveSettings);
@@ -184,43 +198,74 @@ void Application::connectSettingsAutoSave(KremaSettings *settings, QObject *cont
     connect(settings, &KremaSettings::ScreenTransitionChanged, context, saveSettings);
     connect(settings, &KremaSettings::IconScaleChanged, context, saveSettings);
     connect(settings, &KremaSettings::AttentionAnimationDurationChanged, context, saveSettings);
-    connect(settings, &KremaSettings::BadgeDisplayModeChanged, context, saveSettings);
-    connect(settings, &KremaSettings::BadgePositionChanged, context, saveSettings);
-    connect(settings, &KremaSettings::BadgeUseAccentColorChanged, context, saveSettings);
-    connect(settings, &KremaSettings::BadgeCustomColorChanged, context, saveSettings);
+    connect(settings, &KremaSettings::WindowDecorationChanged, context, saveSettings);
+    connect(settings, &KremaSettings::BadgeDecorationChanged, context, saveSettings);
+    connect(settings, &KremaSettings::StatusDecorationChanged, context, saveSettings);
+    connect(settings, &KremaSettings::AudioDecorationChanged, context, saveSettings);
+    connect(settings, &KremaSettings::PreviewMediaControlsChanged, context, saveSettings);
+    connect(settings, &KremaSettings::BackgroundPlayersChanged, context, saveSettings);
+    connect(settings, &KremaSettings::ProgressDecorationChanged, context, saveSettings);
     connect(settings, &KremaSettings::UseSystemColorChanged, context, saveSettings);
     connect(settings, &KremaSettings::UseAccentColorChanged, context, saveSettings);
     connect(settings, &KremaSettings::DodgeActiveOnlyChanged, context, saveSettings);
+    connect(settings, &KremaSettings::RevealOnAttentionChanged, context, saveSettings);
+    connect(settings, &KremaSettings::AttentionRevealDurationChanged, context, saveSettings);
     connect(settings, &KremaSettings::ReserveScreenSpaceChanged, context, saveSettings);
+    connect(settings, &KremaSettings::ShowTrashChanged, context, saveSettings);
+    connect(settings, &KremaSettings::TrashSlotChanged, context, saveSettings);
     connect(settings, &KremaSettings::SeparateLaunchersChanged, context, saveSettings);
+    connect(settings, &KremaSettings::AppMenuEnabledChanged, context, saveSettings);
+    connect(settings, &KremaSettings::AppMenuPositionChanged, context, saveSettings);
 }
 
 void Application::migrateLegacySettings(KremaSettings *settings)
 {
+    // "General" is the krema.kcfg group holding the zoom entries.
+    KConfigGroup group = settings->config()->group(QStringLiteral("General"));
+    constexpr int customPreset = 4;
+    bool changed = migrateDecorationSettings(settings);
+
     // Krema 0.10 stored a single ZoomAnimationDuration (only when changed from
     // its 100 ms default) applied with an ease-out curve to both directions.
     // Map it to the Custom preset with the same duration and easing, so the
     // upgraded dock keeps exactly the old feel, and drop the obsolete key.
-    // "General" is the krema.kcfg group holding the zoom entries.
-    KConfigGroup group = settings->config()->group(QStringLiteral("General"));
     const QString legacyKey = QStringLiteral("ZoomAnimationDuration");
-    if (!group.hasKey(legacyKey)) {
-        return;
+    if (group.hasKey(legacyKey)) {
+        if (!group.hasKey(QStringLiteral("ZoomAnimationPreset"))) {
+            constexpr int easeOut = 2;
+            const int duration = std::clamp(group.readEntry(legacyKey, 100), 0, 1000);
+            settings->setZoomAnimationPreset(customPreset);
+            settings->setZoomInDuration(duration);
+            settings->setZoomOutDuration(duration);
+            settings->setZoomInEasing(easeOut);
+            settings->setZoomOutEasing(easeOut);
+        }
+        group.deleteEntry(legacyKey);
+        changed = true;
     }
 
-    if (!group.hasKey(QStringLiteral("ZoomAnimationPreset"))) {
-        constexpr int customPreset = 4;
-        constexpr int easeOut = 2;
-        const int duration = std::clamp(group.readEntry(legacyKey, 100), 0, 1000);
-        settings->setZoomAnimationPreset(customPreset);
-        settings->setZoomInDuration(duration);
-        settings->setZoomOutDuration(duration);
-        settings->setZoomInEasing(easeOut);
-        settings->setZoomOutEasing(easeOut);
+    // Before ZoomFollowDelay existed, the Custom zoom stayed on the pointer:
+    // keep it there for everyone who has a Custom animation. KConfig does not
+    // store a value that equals the default, so a missing key alone cannot
+    // tell an old Custom animation from a delay set to the default since; the
+    // marker makes this run once per configuration.
+    const QString followDelayMarker = QStringLiteral("ZoomFollowDelayMigrated");
+    if (!group.hasKey(followDelayMarker)) {
+        const auto isStored = [&group](const char *key) {
+            return group.hasKey(key);
+        };
+        constexpr std::array customKeys{"ZoomInDuration", "ZoomOutDuration", "ZoomInEasing", "ZoomOutEasing"};
+        const bool hasCustom = settings->zoomAnimationPreset() == customPreset || std::ranges::any_of(customKeys, isStored);
+        if (hasCustom && !isStored("ZoomFollowDelay")) {
+            settings->setZoomFollowDelay(0);
+        }
+        group.writeEntry(followDelayMarker, true);
+        changed = true;
     }
 
-    group.deleteEntry(legacyKey);
-    settings->save();
+    if (changed) {
+        settings->save();
+    }
 }
 
 int Application::run(const KAboutData &aboutData)
@@ -229,6 +274,13 @@ int Application::run(const KAboutData &aboutData)
     if (QQuickStyle::name().isEmpty()) {
         QQuickStyle::setStyle(QStringLiteral("org.kde.desktop"));
     }
+
+    // While a dock moves off an unplugged monitor no dock window exists:
+    // closing Settings then must not count as closing the last window.
+    setQuitOnLastWindowClosed(false);
+    // Nor may a finished KIO job (a folder listing, a launch) quit Krema while
+    // there is no window yet: it releases the last QEventLoopLocker.
+    setQuitLockEnabled(false);
 
     // Initialize KDE crash handler (must be called early)
     KCrash::initialize();
@@ -240,9 +292,6 @@ int Application::run(const KAboutData &aboutData)
 
     // Enforce single instance via D-Bus (exits if another instance is already running)
     KDBusService service(KDBusService::Unique);
-    connect(&service, &KDBusService::activateRequested, this, [](const QStringList &args, const QString &) {
-        qCInfo(lcApp) << "Another instance attempted to start, ignoring. args:" << args;
-    });
 
     // Initialize Qt resources from static library
     initResources();
@@ -267,6 +316,8 @@ int Application::run(const KAboutData &aboutData)
     m_dockModel = std::make_unique<DockModel>();
     m_dockModel->setPinnedLaunchers(m_settings->pinnedLaunchers());
     m_dockModel->setSeparateLaunchers(m_settings->separateLaunchers());
+    m_dockModel->setTrashSlot(m_settings->trashSlot());
+    m_dockModel->setTrashVisible(m_settings->showTrash());
 
     // Create notification trackers (before QML loading)
     m_notificationTracker = std::make_unique<NotificationTracker>();
@@ -285,6 +336,7 @@ int Application::run(const KAboutData &aboutData)
         QQmlEngine::setObjectOwnership(settings, QQmlEngine::CppOwnership);
         return settings;
     });
+    const auto *decorations = registerDecorations(settings);
     auto *tracker = m_notificationTracker.get();
     qmlRegisterSingletonType<NotificationTracker>("com.bhyoo.krema", 1, 0, "NotificationTracker", [tracker](QQmlEngine *, QJSEngine *) -> QObject * {
         QQmlEngine::setObjectOwnership(tracker, QQmlEngine::CppOwnership);
@@ -301,6 +353,10 @@ int Application::run(const KAboutData &aboutData)
     // KWin's first order list when the protocol is present so the dock does not
     // briefly land on the wrong (first-announced) output before moving.
     m_dockManager = std::make_unique<MultiDockManager>(m_settings.get(), m_dockModel.get(), m_notificationTracker.get(), this);
+    // Launching Krema again, e.g. from the application launcher, opens its
+    // settings: the dock itself is already there.
+    connect(&service, &KDBusService::activateRequested, m_dockManager.get(), &MultiDockManager::showSettings);
+    setupAttentionReveal();
     auto *outputOrder = OutputOrderMonitor::instance();
     if (outputOrder->orderReady()) {
         m_dockManager->initialize();
@@ -333,6 +389,22 @@ int Application::run(const KAboutData &aboutData)
         m_dockModel->setSeparateLaunchers(m_settings->separateLaunchers());
     });
 
+    connect(s, &KremaSettings::ShowTrashChanged, this, [this]() {
+        m_dockModel->setTrashVisible(m_settings->showTrash());
+    });
+
+    // Connect to media players and the audio server only for what is shown.
+    const auto applyMediaSettings = [this, decorations]() {
+        auto *media = m_dockModel->media();
+        media->setPlayersEnabled(m_settings->previewMediaControls() || m_settings->backgroundPlayers());
+        media->setAudioEnabled(decorations->audio()->shown() || m_settings->previewMediaControls());
+        m_dockModel->backgroundApps()->setEnabled(m_settings->backgroundPlayers());
+    };
+    applyMediaSettings();
+    connect(s, &KremaSettings::BackgroundPlayersChanged, this, applyMediaSettings);
+    connect(decorations->audio(), &Decoration::changed, this, applyMediaSettings);
+    connect(s, &KremaSettings::PreviewMediaControlsChanged, this, applyMediaSettings);
+
     // Monitor mode change
     connect(s, &KremaSettings::MonitorModeChanged, this, [this]() {
         m_dockManager->setMonitorMode(static_cast<MultiDockManager::MonitorMode>(m_settings->monitorMode()));
@@ -345,7 +417,47 @@ int Application::run(const KAboutData &aboutData)
     // Register global shortcuts (KGlobalAccel)
     registerGlobalShortcuts();
 
+    // Leave through the event loop when asked to stop, so that the KWin scripts
+    // and temporary files are cleaned up.
+    auto *signalHandler = KSignalHandler::self();
+    signalHandler->watchSignal(SIGTERM);
+    signalHandler->watchSignal(SIGINT);
+    connect(signalHandler, &KSignalHandler::signalReceived, this, [] {
+        QCoreApplication::exit(0);
+    });
+
     return exec();
+}
+
+void Application::setupAttentionReveal()
+{
+    m_attentionTracker = std::make_unique<AttentionTracker>(m_dockModel.get(), m_launcherEntryTracker.get(), m_notificationTracker.get());
+    m_attentionReveal = std::make_unique<AttentionReveal>();
+    connect(m_attentionTracker.get(), &AttentionTracker::updated, m_attentionReveal.get(), &AttentionReveal::update);
+
+    const auto updateDnd = [this]() {
+        m_attentionReveal->setInhibited(m_notificationTracker->dndActive());
+    };
+    connect(m_notificationTracker.get(), &NotificationTracker::dndActiveChanged, this, updateDnd);
+    updateDnd();
+
+    auto *s = m_settings.get();
+    const auto updateDuration = [this, s]() {
+        m_attentionReveal->setDuration(s->attentionRevealDuration() * 1000);
+    };
+    connect(s, &KremaSettings::AttentionRevealDurationChanged, this, updateDuration);
+    updateDuration();
+
+    const auto updateEnabled = [this, s]() {
+        m_attentionTracker->setEnabled(s->revealOnAttention());
+        if (!s->revealOnAttention()) {
+            m_attentionReveal->reset();
+        }
+    };
+    connect(s, &KremaSettings::RevealOnAttentionChanged, this, updateEnabled);
+    updateEnabled();
+
+    m_dockManager->setAttentionReveal(m_attentionReveal.get());
 }
 
 void Application::registerGlobalShortcuts()
@@ -386,7 +498,10 @@ void Application::registerGlobalShortcuts()
         }
     });
 
-    // Meta+1..9: Activate N-th app (targets primary dock)
+    updateAppMenuShortcut();
+    connect(m_settings.get(), &KremaSettings::AppMenuEnabledChanged, this, &Application::updateAppMenuShortcut);
+
+    // Meta+1..9: Activate N-th app, not counting Trash (targets primary dock)
     for (int i = 1; i <= 9; ++i) {
         auto *activateAction = m_actionCollection->addAction(QStringLiteral("activate-entry-%1").arg(i));
         activateAction->setText(i18nc("@action global shortcut", "Activate Entry %1", i));
@@ -395,7 +510,7 @@ void Application::registerGlobalShortcuts()
         kga->setShortcut(activateAction, {seq});
         connect(activateAction, &QAction::triggered, this, [this, i]() {
             if (auto *shell = m_dockManager->activeShell()) {
-                shell->actions()->activate(i - 1);
+                shell->actions()->activate(m_dockModel->itemIndex(i - 1));
             }
         });
     }
@@ -409,12 +524,74 @@ void Application::registerGlobalShortcuts()
         kga->setShortcut(newInstanceAction, {seq});
         connect(newInstanceAction, &QAction::triggered, this, [this, i]() {
             if (auto *shell = m_dockManager->activeShell()) {
-                shell->actions()->newInstance(i - 1);
+                shell->actions()->newInstance(m_dockModel->itemIndex(i - 1));
             }
         });
     }
 
     qCDebug(lcApp) << "Global shortcuts registered";
+}
+
+void Application::updateAppMenuShortcut()
+{
+    // Offered in System Settings only while the button is enabled. An action
+    // that is merely inactive would keep its key from other applications
+    // (kglobalacceld before Plasma 6.7), so it is unregistered and Krema
+    // remembers the user's key.
+    const QString id = QStringLiteral("toggle-app-menu");
+    auto *kga = KGlobalAccel::self();
+    const bool enabled = m_settings->appMenuEnabled();
+    auto *action = m_actionCollection->action(id);
+    if (enabled && action) {
+        return;
+    }
+    // A key without an action: the button was disabled while Krema was not running.
+    if (!enabled && !action && kga->globalShortcut(m_actionCollection->componentName(), id).isEmpty()) {
+        return;
+    }
+
+    if (!action) {
+        action = m_actionCollection->addAction(id);
+        action->setText(i18nc("@action global shortcut", "Open App Menu"));
+        connect(action, &QAction::triggered, this, [this]() {
+            if (auto *shell = m_dockManager->shellAtCursor()) {
+                shell->toggleAppMenu();
+            }
+        });
+        // No default key: Plasma's launcher owns Meta and Alt+F1.
+        kga->setDefaultShortcut(action, {});
+        kga->setShortcut(action, {});
+    }
+
+    KConfigGroup saved = m_settings->config()->group(QStringLiteral("Shortcuts"));
+    QList<QKeySequence> keys = kga->shortcut(action);
+    if (!enabled) {
+        // Without a key now, a saved one is still waiting to become free.
+        if (!keys.isEmpty()) {
+            saved.writeEntry(id, QKeySequence::listToString(keys, QKeySequence::PortableText));
+            saved.sync();
+        }
+        kga->removeAllShortcuts(action);
+        delete m_actionCollection->takeAction(action);
+        return;
+    }
+
+    if (!saved.hasKey(id)) {
+        return;
+    }
+    if (keys.isEmpty()) {
+        keys = QKeySequence::listFromString(saved.readEntry(id, QString()), QKeySequence::PortableText);
+        // Newer kglobalacceld lets two applications share a key.
+        keys.removeIf([](const QKeySequence &key) {
+            return key.isEmpty() || !KGlobalAccel::isGlobalShortcutAvailable(key);
+        });
+        if (keys.isEmpty()) {
+            return; // taken meanwhile: try again next time
+        }
+        kga->setShortcut(action, keys, KGlobalAccel::NoAutoloading);
+    }
+    saved.deleteEntry(id);
+    saved.sync();
 }
 
 } // namespace krema

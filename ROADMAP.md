@@ -90,6 +90,7 @@ Introduces Kirigami/KDE Plasma APIs across QML UI for enhanced native integratio
   - [x] Dock position selection
   - [x] Background opacity slider
   - [x] Background style selection (delivered in M7)
+  - [x] Direct-manipulation redesign: live dock stages, 3D light scene, exact values on demand, undo/redo (`docs/settings-redesign-prd.md`)
 - [x] "Settings..." entry in dock context menu
 
 ---
@@ -188,7 +189,8 @@ Extensible widget architecture.
 - [ ] X11 platform backend (NET_WM hints, strut, input region) — low priority since KDE Plasma 6 is Wayland-first
 - [ ] Plasmoid hosting feasibility study
 - [ ] Liquid Glass background effect (multi-layer refraction)
-- [ ] App menu / trash can widgets
+- [x] App menu
+- [x] Trash item
 - [x] CI pipeline (GitHub Actions)
 - [x] Comprehensive test suite (Catch2 unit/integration/KWin, Qt Quick Test QML, selenium-webdriver-at-spi E2E)
 
@@ -202,7 +204,7 @@ Extensible widget architecture.
 | Desktop Environment | **KDE Plasma 6** (Wayland only) |
 | UI Framework | Qt 6.8+ / Qt Quick |
 | KDE Frameworks | KDE Frameworks 6.0+ (Config, WindowSystem, I18n, CoreAddons, DBusAddons, GlobalAccel, IconThemes) |
-| KDE Plasma Integration | Task Manager and Notification Manager QML modules, LayerShellQt, KPipeWire |
+| KDE Plasma Integration | Task Manager and Notification Manager QML modules, LayerShellQt, KPipeWire, PulseAudioQt |
 | Additional KDE Libraries | Kirigami, Kirigami Addons, KColorScheme, KService, KIO, KJobWidgets, KCrash, KXmlGui |
 | Rendering | QRhi (automatic Vulkan/OpenGL selection) |
 | Build System | CMake + ECM + Ninja |

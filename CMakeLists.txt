@@ -3,7 +3,7 @@
 
 cmake_minimum_required(VERSION 3.22)
 
-project(krema VERSION 0.13.0 LANGUAGES C CXX)
+project(krema VERSION 0.15.0 LANGUAGES C CXX)
 
 set(QT_MIN_VERSION "6.8.0")
 set(KF6_MIN_VERSION "6.0.0")
@@ -40,8 +40,10 @@ find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS
 # Qt 6.9 moved private targets into separate CMake packages.
 if(Qt6Gui_VERSION VERSION_GREATER_EQUAL "6.9.0")
     find_package(Qt6GuiPrivate ${Qt6Gui_VERSION} EXACT REQUIRED)
+    find_package(Qt6WaylandClientPrivate ${Qt6Gui_VERSION} EXACT REQUIRED)
 endif()
 find_package(KF6 ${KF6_MIN_VERSION} REQUIRED COMPONENTS
+    GuiAddons
     WindowSystem
     Config
     CoreAddons
@@ -60,6 +62,7 @@ find_package(KF6Kirigami ${KF6_MIN_VERSION} REQUIRED)
 find_package(KF6KirigamiAddons REQUIRED)
 find_package(LayerShellQt ${LAYER_SHELL_QT_MIN_VERSION} REQUIRED)
 find_package(KPipeWire REQUIRED)
+find_package(KF6PulseAudioQt REQUIRED)
 find_package(Wayland 1.22 REQUIRED COMPONENTS Client)
 find_package(WaylandScanner REQUIRED)
 

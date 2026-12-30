@@ -23,6 +23,7 @@ pkgbase = krema
 	depends = ki18n>=6.0
 	depends = kglobalaccel>=6.0
 	depends = kcolorscheme>=6.0
+	depends = kguiaddons>=6.0
 	depends = kiconthemes>=6.0
 	depends = kcrash>=6.0
 	depends = kxmlgui>=6.0
@@ -35,6 +36,7 @@ pkgbase = krema
 	depends = plasma-workspace
 	depends = kpipewire
 	depends = pipewire
+	depends = pulseaudio-qt
 	depends = wayland>=1.22
 	source = krema-0.10.0.tar.gz::https://github.com/isac322/krema/archive/v0.10.0.tar.gz
 	sha256sums = 89612ed09921fa2990bc49f222352590e428a4fb38cd04b1cbefa87162bad7f0

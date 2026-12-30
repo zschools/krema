@@ -20,7 +20,7 @@
 #include <cmath>
 #include <limits>
 
-Q_LOGGING_CATEGORY(lcLauncherEntry, "krema.launcherentry")
+Q_LOGGING_CATEGORY(lcLauncherEntry, "krema.launcherentry", QtInfoMsg)
 
 namespace krema
 {
@@ -186,6 +186,12 @@ QString LauncherEntryTracker::storageIdFor(const QUrl &launcherUrl) const
     storageId = m_mappingRules.value(storageId, storageId);
     m_storageIdCache.insert(launcherUrl, storageId);
     return storageId;
+}
+
+bool LauncherEntryTracker::countAllowedFor(const QUrl &launcherUrl) const
+{
+    const QString storageId = storageIdFor(launcherUrl);
+    return !storageId.isEmpty() && countAllowed(storageId);
 }
 
 int LauncherEntryTracker::count(const QUrl &launcherUrl) const

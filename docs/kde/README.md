@@ -29,6 +29,7 @@ Verified API documentation from actual KDE headers (`/usr/include/`).
 | Document | Description |
 |----------|-------------|
 | [desktop-actions.md](desktop-actions.md) | KService::actions / KServiceAction, KIO::ApplicationLauncherJob, KNotificationJobUiDelegate — .desktop file actions in the dock item menu |
+| [app-menu.md](app-menu.md) | KApplicationTrader / KServiceGroup / KSycoca - installed applications, menu categories, layer-shell popup with keyboard focus |
 
 ### M5: Theming & i18n
 
@@ -50,6 +51,7 @@ Verified API documentation from actual KDE headers (`/usr/include/`).
 | Document | Description |
 |----------|-------------|
 | [notification-badges.md](notification-badges.md) | Multi-source badge architecture — RegisterWatcher, SNI, Unity API, EWMH; all apps coverage |
+| [media-integration.md](media-integration.md) | MPRIS and PulseAudioQt — matching players and audio streams to dock items |
 
 ### M7: Visual Effects
 
@@ -77,6 +79,12 @@ Verified API documentation from actual KDE headers (`/usr/include/`).
 | Document | Description |
 |----------|-------------|
 | [settings-window-patterns.md](settings-window-patterns.md) | KDE settings window patterns — KConfigDialog, KQuickConfigModule, ConfigurationView+ConfigurationModule, StatefulWindow; Krema's custom sidebar window and its per-open lifecycle |
+
+### Dock Items
+
+| Document | Description |
+|----------|-------------|
+| [trash.md](trash.md) | KIO Trash — empty/full state of `trash:/`, DeleteOrTrashJob, OpenUrlJob, icons, drops |
 
 ### Reference
 

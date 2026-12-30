@@ -1,6 +1,6 @@
 Format: 1.0
 Source: krema
-Version: 0.13.0-1
+Version: 0.15.0-1
 Binary: krema
 Maintainer: Byeonghoon Yoo <bhyoo@bhyoo.com>
 Architecture: any
@@ -13,6 +13,7 @@ Build-Depends: debhelper-compat (= 13),
                qt6-base-private-dev (>= 6.8.0),
                qt6-declarative-dev (>= 6.8.0),
                qt6-wayland-dev,
+               qt6-wayland-private-dev,
                libwayland-bin,
                qt6-shadertools-dev (>= 6.8.0),
                libkf6windowsystem-dev (>= 6.0.0),
@@ -22,6 +23,7 @@ Build-Depends: debhelper-compat (= 13),
                libkf6i18n-dev (>= 6.0.0),
                libkf6globalaccel-dev (>= 6.0.0),
                libkf6colorscheme-dev (>= 6.0.0),
+               libkf6guiaddons-dev (>= 6.0.0),
                libkf6iconthemes-dev (>= 6.0.0),
                libkf6crash-dev (>= 6.0.0),
                libkf6xmlgui-dev (>= 6.0.0),
@@ -32,7 +34,8 @@ Build-Depends: debhelper-compat (= 13),
                kirigami-addons-dev,
                liblayershellqtinterface-dev (>= 6.0.0),
                libkpipewire-dev,
+               libkf6pulseaudioqt-dev,
                libwayland-dev (>= 1.22)
-DEBTRANSFORM-TAR: krema-0.13.0.tar.gz
+DEBTRANSFORM-TAR: krema-0.15.0.tar.gz
 Files:
- 00000000000000000000000000000000 0 krema-0.13.0.tar.gz
+ 00000000000000000000000000000000 0 krema-0.15.0.tar.gz

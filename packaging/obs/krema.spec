@@ -1,18 +1,26 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Krema Contributors
 
+# Qt private/QPA APIs are pinned to the build-root minor release because
+# their ABI is not stable across minors.
+%global krema_qt_version %(rpm -q --whatprovides 'cmake(Qt6Gui)' --qf '%%|EPOCH?{%%{EPOCH}:}:{}|%%{VERSION} ' 2>/dev/null | xargs -n1 | grep -E '^([0-9]+:)?[0-9]+[.][0-9]+' | head -n1 | sed -E 's/[-+~].*$//' | cut -d. -f1,2)
+%global krema_qt_next_minor %(v='%{krema_qt_version}'; if [ -n "$v" ]; then e=; r="$v"; if [ "${v#*:}" != "$v" ]; then e="${v%:*}:"; r="${v#*:}"; fi; printf '%%s%%s.%%s' "$e" "${r%.*}" "$((${r#*.} + 1))"; fi)
+# COPR never rebuilds for a dependency, so a new Qt minor needs a rebuild of the
+# same tag. The Qt suffix makes that rebuild a newer package that dnf upgrades to.
+%if ! 0%{?suse_version}
+%global krema_qt_release %(v='%{krema_qt_version}'; if [ -n "$v" ]; then printf '.qt%%s' "${v#*:}"; fi)
+%endif
+
+%global krema_base_release 1%{?dist}
+
 Name:           krema
-Version:        0.13.0
-Release:        1%{?dist}
+Version:        0.15.0
+Release:        %{krema_base_release}%{?krema_qt_release}
 Summary:        A lightweight dock for KDE Plasma 6
 
 License:        GPL-3.0-or-later AND MIT-CMU
 URL:            https://krema.bhyoo.com/
 Source0:        https://github.com/isac322/%{name}/archive/v%{version}/%{name}-%{version}.tar.gz
-# Qt private/QPA APIs are pinned to the build-root minor release because
-# their ABI is not stable across minors.
-%global krema_qt_version %(rpm -q --whatprovides 'cmake(Qt6Gui)' --qf '%%|EPOCH?{%%{EPOCH}:}:{}|%%{VERSION} ' 2>/dev/null | xargs -n1 | grep -E '^([0-9]+:)?[0-9]+[.][0-9]+' | head -n1 | sed -E 's/[-+~].*$//' | cut -d. -f1,2)
-%global krema_qt_next_minor %(v='%{krema_qt_version}'; if [ -n "$v" ]; then e=; r="$v"; if [ "${v#*:}" != "$v" ]; then e="${v%:*}:"; r="${v#*:}"; fi; printf '%%s%%s.%%s' "$e" "${r%.*}" "$((${r#*.} + 1))"; fi)
 
 BuildRequires:  cmake >= 3.22
 %if 0%{?suse_version}
@@ -28,6 +36,7 @@ BuildRequires:  cmake(Qt6Core) >= 6.8.0
 BuildRequires:  cmake(Qt6Gui) >= 6.8.0
 %if 0%{?suse_version}
 BuildRequires:  qt6-gui-private-devel >= 6.8.0
+BuildRequires:  qt6-waylandclient-private-devel >= 6.8.0
 %else
 BuildRequires:  qt6-qtbase-private-devel >= 6.8.0
 %endif
@@ -50,6 +59,7 @@ BuildRequires:  cmake(KF6DBusAddons) >= 6.0.0
 BuildRequires:  cmake(KF6I18n) >= 6.0.0
 BuildRequires:  cmake(KF6GlobalAccel) >= 6.0.0
 BuildRequires:  cmake(KF6ColorScheme) >= 6.0.0
+BuildRequires:  cmake(KF6GuiAddons) >= 6.0.0
 BuildRequires:  cmake(KF6IconThemes) >= 6.0.0
 BuildRequires:  cmake(KF6Crash) >= 6.0.0
 BuildRequires:  cmake(KF6XmlGui) >= 6.0.0
@@ -63,6 +73,7 @@ BuildRequires:  cmake(KF6KirigamiAddons)
 # Plasma and system
 BuildRequires:  cmake(LayerShellQt) >= 6.0.0
 BuildRequires:  cmake(KPipeWire)
+BuildRequires:  cmake(KF6PulseAudioQt)
 BuildRequires:  pkgconfig(wayland-client) >= 1.22
 # Owns the hicolor icon theme directories used by the installed app icons
 BuildRequires:  hicolor-icon-theme
@@ -98,6 +109,12 @@ successor to Latte Dock. It features parabolic zoom animations, window
 previews via PipeWire, and deep integration with KDE Plasma desktop.
 
 %prep
+%if "%{?krema_qt_release}" != ""
+# mock writes a source package before it installs Qt, so without the Qt suffix,
+# and another one after the build. It fails if it finds both. The path is mock's
+# own build directory, so other builds keep their source packages.
+rm -f /builddir/build/SRPMS/%{name}-%{version}-%{krema_base_release}.src.rpm
+%endif
 %autosetup -p1
 
 %build
@@ -121,5 +138,9 @@ previews via PipeWire, and deep integration with KDE Plasma desktop.
 %else
 %{_sysconfdir}/xdg/autostart/com.bhyoo.krema.autostart.desktop
 %endif
+%dir %{_prefix}/lib/systemd/user/app-com.bhyoo.krema.autostart@.service.d
+%{_prefix}/lib/systemd/user/app-com.bhyoo.krema.autostart@.service.d/10-restart.conf
+%dir %{_prefix}/lib/systemd/user/app-com.bhyoo.krema@.service.d
+%{_prefix}/lib/systemd/user/app-com.bhyoo.krema@.service.d/10-restart.conf
 %{_datadir}/metainfo/com.bhyoo.krema.metainfo.xml
 %{_datadir}/icons/hicolor/*/apps/com.bhyoo.krema.*

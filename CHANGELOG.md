@@ -10,26 +10,140 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Added a "Start at login" switch in the new General section of Behavior settings. Krema already started automatically via a system-wide autostart entry but offered no way to turn that off; the switch now controls a per-user autostart entry, and turning it off disables autostart for the current user only.
-- Added a "Maximized margin" setting (Settings → Layout & Position, below Floating margin). It reserved extra space past the dock itself, so a maximized window stopped that far from the dock. It did not move the dock and applied whether Floating was on or off.
-- Added per-side "Panel padding" settings (top, right, bottom, left; Settings → Layout & Position, below Maximized margin) that set the space between the dock background and the icon row on each side independently.
-- Added a "Glass effect" switch for the Tinted panel style (Settings → Panel Style, above Opacity). When on, the compositor blurred what was behind the dock through the tint color, giving the tinted background a frosted-glass look. The backdrop colors were boosted in saturation and the panel gained a specular rim highlight along its edges with a soft sheen, approximating the liquid glass look; true refraction was not possible from the dock side, because on Wayland only the compositor can process what is behind a window.
-- Added a "Glass intensity" slider under the Tinted "Glass effect" switch (Settings → Panel Style). Dragging it strengthened or softened the glass rim light and sheen on the dock and in the preview, applied live.
-- Added a window list to the dock's right-click menu for apps with multiple windows: each window's title appeared above the close action, clicking a title activated that window, and "Close" became "Close All". A "Window title length" slider (Settings → Behavior → Tasks) capped how long those titles could be, defaulting to 60 characters, with 0 keeping the full title.
-- Added "Custom indicator colors" (Settings → Panel Style → Indicator). With it on, the running indicator dots used separate custom colors for the active window and for inactive windows; with it off, the dots followed the theme as before.
+- Added a "Maximized margin" setting (Settings → Position → Maximized windows). It reserved extra space past the dock itself, so a maximized window stopped that far from the dock. It did not move the dock and applied whether Floating was on or off.
+- Added per-side "Panel padding" settings (top, right, bottom, left; Settings → Position → Panel padding) that set the space between the dock background and the icon row on each side independently.
+- Added a "Glass effect" switch for the Tinted panel style (Settings → Look → Material, above Opacity). When on, the compositor blurred what was behind the dock through the tint color, giving the tinted background a frosted-glass look. The backdrop colors were boosted in saturation and the panel gained a specular rim highlight along its edges with a soft sheen, approximating the liquid glass look; true refraction was not possible from the dock side, because on Wayland only the compositor can process what is behind a window.
+- Added a "Glass intensity" slider under the Tinted "Glass effect" switch (Settings → Look → Material). Dragging it strengthened or softened the glass rim light and sheen on the dock and in the preview, applied live.
+- Added a window list to the dock's right-click menu for apps with multiple windows: each window's title appeared above the close action, clicking a title activated that window, and "Close" became "Close All". A "Window title length" slider (Settings → Behavior → Clicking an app) capped how long those titles could be, defaulting to 60 characters, with 0 keeping the full title.
+- Added "Custom indicator colors" (Settings → Look → Indicator). With it on, the running indicator dots used separate custom colors for the active window and for inactive windows; with it off, the dots followed the theme as before.
 
 ### Changed
 
-- Kept Settings, About Krema, and Quit in the application right-click menu (above the close actions) while also adding them to the new right-click menu on empty dock space.
-- Moved "Close" to the very bottom of the dock's right-click menu. "About Krema" and "Quit" took the place Close used to occupy, above "Settings...".
+- Kept Krema Settings, About Krema, and Quit in the application right-click menu (above the close actions) while also adding them to the new right-click menu on empty dock space.
+- Moved "Close" to the very bottom of the dock's right-click menu. "About Krema" and "Quit" took the place Close used to occupy, above "Krema Settings...".
 - Removed the app name / window title header (and its separator) from the top of the dock's right-click menu, so the menu now starts directly with the app's actions such as "New Window".
 - Changed the panel Opacity slider to step in half-percent increments instead of 5 percent, so fine opacity adjustments took a single arrow press or a short drag.
 
 ### Fixed
 
-- Fixed maximized windows expanding over the space the dock reserves after the screen was locked or the machine woke from sleep. Across such a cycle the compositor kept the reservation surface mapped but silently dropped its exclusive zone, and nothing restored it until Krema was restarted. The dock now rebuilds its reservation surface when it recovers from an unlock or a screen change, and asserts the reservation once more after the new surfaces settle.
+- Fixed the Tinted glass effect sometimes missing its backdrop blur after Krema started. The blur was only requested if KWin had already announced it, which at startup it had not; it is now requested unconditionally like the other blurred styles and applied as soon as KWin announces the effect.
+- Fixed the frosted-glass blur behind the Tinted panel keeping the size the dock had when the style was last applied. Opening or closing apps resized the glass bar but not the blurred backdrop, which overflowed a shrunken dock and fell short of a grown one; the blur region now follows the panel like it does for the other blurred styles.
+- Fixed maximized windows expanding over the space the dock reserves after the screen was locked or the machine woke from sleep. Across such a cycle the compositor kept the reservation surface mapped but silently dropped its exclusive zone, and nothing restored it until Krema was restarted. The dock now rebuilds its reservation surface when it recovers from an unlock or a screen change, briefly dropping the reservation before restoring it so the compositor re-maximizes windows that stretched across the reserved space while the output was away; maximized windows settle once, briefly, after such a recovery.
 - Right-clicking another dock icon while a context menu was open only closed that menu, because the menu's popup grab consumed the click. The menu now switches straight to the clicked icon's menu in a single click. Right-clicking the same icon again still just closes its menu.
 - Fixed the first right-click on a dock icon sometimes doing nothing, so the context menu needed a second click. Presses and clicks now resolve the icon from the click position itself with freshly published icon geometry instead of relying on hover state that can lag a re-centring layout or the post-menu reconciliation.
+## [0.15.0] - 2026-12-27
+
+Krema can now control your music, open any app and show each badge where you want it.
+
+### Highlights
+
+- **Media controls:** play, seek and set the volume from an app's window preview, and click the speaker badge on its icon to mute it.
+- **Free badges:** drag the window count, notifications, progress and speaker badge around the icon, change their style, or drag them off to hide them (#102).
+- **App menu:** add a button that opens a searchable menu of all your apps (#166).
+
+![A window preview with media controls and a volume slider above the dock](https://media.githubusercontent.com/media/isac322/krema/v0.15.0/branding/screenshots/media-controls.png)
+
+### New
+
+- Trash item: open it, empty it, or drop files on it (#93)
+- Panel border in the system color, the accent color or your own (#165)
+- A hidden dock can come out when an app calls for you (#170)
+- Zoom curve: choose how many icons grow, and zoom up to 8x (#122)
+- Follow delay: the zoom glides after the pointer (#121)
+- Apps that play without a window keep an icon with media controls
+
+### Changed
+
+- Icons drag as in the macOS Dock, and an app leaves only once "Remove" shows
+- The default Natural zoom trails the pointer by up to 70 ms; Quick, Relaxed and Instant do not
+- Hovering the dock uses about 40% less CPU time, and closing Settings frees most of its memory
+- Previews of minimized windows stay live
+
+### Fixed
+
+- Crashes when the monitor with the dock went away, when a dropped file started an app, and when icons zoomed in a very long dock
+- Krema quit when Settings closed after a monitor was unplugged, or when a file operation ended with no dock on screen
+- The dock could freeze after many monitor changes in "Follow active display"
+- Settings → Position could take up huge amounts of memory
+- A file dropped on the dock with Shift held could be deleted by the app it came from
+- A web page could make Krema load an image through its window title
+- Other programs could pose as KWin to show or move the dock
+
+<details>
+<summary><b>Small fixes and details</b></summary>
+
+- The speaker badge and volume need PipeWire; Flatpak and Snap apps that use PulseAudio need PipeWire 1.6.12 or newer
+- Media keys work while the dock has the keyboard: `M` mutes, `Space` plays or pauses, `J` and `L` skip 10 seconds
+- Pressing and holding an icon opens its menu
+- Dragging a file to the screen edge brings up a hidden dock that has the Trash item
+- Badges shrink together where room runs out, and bounce with their icon
+- At most four windows of a preview are live at once
+- Previews use the dock's blur and tint, center on their icon and fit small screens
+- An open preview and the keyboard selection stay with their app when icons move
+- The dock background is blurred from the start and follows color scheme changes
+- Dodge windows and the screen edge no longer hide, reopen or slide the dock at the wrong moment
+- Other monitors keep their dock hidden after unlocking in "Follow active display"
+- Clicks beside magnified icons and after a closed preview reach the window below
+- Dropped files go to the icon under the pointer on side docks
+- Starting apps stay where they were dropped, and a drag never moves another app
+- Per-screen `IconSize` and `MaxZoomFactor` apply to the whole dock
+- Krema leaves no script behind in KWin and no debug messages in the journal
+
+</details>
+
+Thanks to @Sadi58 (#102), @cameronschoettle3-crypto (#166), @iguruspain (#165), @H2AIL (#170) and @wmostert76 (#121, #122) for their ideas, @Logesh-Kumar-002 for the idea of media controls (#175), and @vicanera for cutting CPU use (#168).
+
+## [0.14.0] - 2026-12-24
+
+A new Settings window: shape your dock by hand instead of moving sliders.
+
+### Highlights
+
+- **Direct manipulation:** pull a corner to resize icons, spread them apart, carry the dock to another edge.
+- **3D light and shadow:** move a lamp and the shadow follows, or pick one of five moods.
+- **Easier to open:** right-click any app icon, or start Krema again.
+
+![The Light & Shadow page in the new Settings window](https://media.githubusercontent.com/media/isac322/krema/v0.14.0/branding/screenshots/settings.png)
+
+### New
+
+- Undo, redo and per-page Restore Defaults in Settings
+- Exact Values (`Ctrl+E`): a numeric field for every size, delay and opacity
+- openSUSE Leap 16.1 packages (#174)
+
+### Changed
+
+- Icon opacity, icon scale and corner radius moved to the Look page
+- Fedora COPR packages follow Qt updates (#173)
+
+<details>
+<summary><b>Small fixes and details</b></summary>
+
+- Dragging an icon on a busy machine could move its neighbor instead
+- Settings could fall behind another window when opened from the keyboard
+- A `Ctrl+F` tooltip covered the sidebar in Settings
+- Behavior and Window Previews react with your real delays
+- The two About pages became one
+
+</details>
+
+Thanks to @zakaria-kabir for reporting the Fedora crash after a Qt update (#173).
+
+## [0.13.1] - 2026-12-21
+
+Krema v0.13.1 improved stability and icon sizing on this lightweight KDE Plasma 6 dock for Wayland, fixing mid-animation explicit-sync disconnects, Shadow settings crashes, Wayland portal file drops, and tiny small-raster icons such as Steam games. It also added automatic recovery when Plasma-launched Krema exits unexpectedly and Fedora 45 OBS packaging targets.
+
+### Added
+
+- Added Fedora 45 to the OBS packaging targets for x86_64 and aarch64.
+
+### Fixed
+
+- Kept local file drops working when Qt's Wayland portal returned a transfer token instead of the original file URL.
 - Stopped Krema from crashing when turning off the dock shadow or switching away from the Shadow page while the Settings window remained open.
+- Stopped the dock from vanishing mid-animation on systems using Wayland explicit sync (such as current NVIDIA drivers), where KWin previously closed Krema's connection with a protocol error during slides or resizes.
+- Restarted Krema automatically after a crash or lost KWin connection when started by Plasma (autostart, the application launcher, or KRunner), while keeping explicit quit permanent.
+- Stopped dock icons for apps and games that only provide small raster icons (such as Steam and Proton windows with 32×32 window icons) from shrinking to a tiny icon when icon size normalization was enabled.
 
 ## [0.13.0] - 2026-11-02
 
