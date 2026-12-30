@@ -17,9 +17,11 @@ class QScreen;
 namespace krema
 {
 
+class AttentionReveal;
 class DockModel;
 class DockShell;
 class EdgeTrigger;
+class MultiDockManagerTestAccess;
 class NotificationTracker;
 class SettingsWindow;
 
@@ -49,6 +51,9 @@ public:
     explicit MultiDockManager(KremaSettings *settings, DockModel *model, NotificationTracker *tracker, QObject *parent = nullptr);
     ~MultiDockManager() override;
 
+    /// Show hidden docks while @p reveal asks for it. Call before initialize().
+    void setAttentionReveal(AttentionReveal *reveal);
+
     /// Initialize all dock shells based on the current monitor mode.
     void initialize();
 
@@ -68,6 +73,9 @@ public:
     /// primaryShell(). In Follow Active mode returns activeShell().
     [[nodiscard]] DockShell *shellAtCursor() const;
 
+    /// Open the settings window, or raise it if it is open.
+    void showSettings();
+
     /// Return all active shells.
     [[nodiscard]] QList<DockShell *> shells() const;
 
@@ -76,6 +84,8 @@ Q_SIGNALS:
     void pinnedLaunchersChanged();
 
 private:
+    friend class MultiDockManagerTestAccess;
+
     enum FollowActiveTrigger {
         TriggerMouse = 0,
         TriggerFocus = 1,
@@ -113,6 +123,7 @@ private:
     KremaSettings *m_settings;
     DockModel *m_model;
     NotificationTracker *m_tracker;
+    AttentionReveal *m_attentionReveal = nullptr;
 
     MonitorMode m_mode = PrimaryOnly;
     // One settings dialog for all docks. Declared before m_shells so it outlives

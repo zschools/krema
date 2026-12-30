@@ -20,6 +20,7 @@ layout(std140, binding = 0) uniform buf {
     float shadowB;
     float shadowA;
     float margin;
+    float maskPanel;
 };
 
 float roundedBoxSDF(vec2 center, vec2 halfSize, float radius) {
@@ -61,9 +62,17 @@ void main() {
     // erf(d / (sigma * sqrt(2))) gives exact Gaussian blur for straight edges
     float shadow = 0.5 - 0.5 * erf_approx(d / (sigma * 1.4142135));
 
-    // Mask out shadow inside the panel body (prevents dark overlay on panel)
+    // Mask out shadow inside the panel body (prevents dark overlay on panel);
+    // maskPanel 0 keeps it, for a panel drawn floating above the ground.
+    // maskPanel 2 cuts it exactly at the panel edge, so none of it shows
+    // through a panel border.
     float panelDist = roundedBoxSDF(groundPos, halfSize, cornerRadius);
-    shadow *= smoothstep(-1.5, 0.5, panelDist);
+    if (maskPanel > 1.5) {
+        float px = max(length(vec2(dFdx(panelDist), dFdy(panelDist))), 1e-4);
+        shadow *= clamp(0.5 + panelDist / px, 0.0, 1.0);
+    } else if (maskPanel > 0.5) {
+        shadow *= smoothstep(-1.5, 0.5, panelDist);
+    }
 
     float alpha = shadow * shadowA * qt_Opacity;
     fragColor = vec4(shadowR * alpha, shadowG * alpha, shadowB * alpha, alpha);

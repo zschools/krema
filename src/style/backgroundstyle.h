@@ -4,6 +4,7 @@
 #pragma once
 
 #include <QColor>
+#include <QRegion>
 #include <QWindow>
 
 namespace krema
@@ -26,6 +27,25 @@ void applyBackgroundToWindow(QWindow *window, BackgroundStyleType type, const QR
 /// Remove all compositor effects (blur, contrast) from @p window.
 void removeBackgroundFromWindow(QWindow *window);
 
+/// BorderColorSource values (see krema.kcfg).
+enum class BorderColorSource : int {
+    SystemHeader = 0,
+    Accent = 1,
+    Custom = 2,
+};
+
+/// Compositor effect region of a rounded panel without a border.
+QRegion computePanelRegion(const QRect &panel, int cornerRadius);
+
+/// Compositor effect region of the @p fill inside a panel border, in logical
+/// pixels. Rounded inward everywhere: nothing under the border is included.
+QRegion computeInnerRegion(const QRectF &fill, qreal cornerRadius);
+
+/// Compute the color of the panel border. It does not depend on the background
+/// style or its opacity.
+/// @param customColorHex Custom source color (hex RGB or ARGB). The Header color is used when it is invalid.
+QColor computeBorderColor(BorderColorSource source, const QString &customColorHex);
+
 /// Compute the background color for a QML Rectangle.
 /// @param tintColorHex Tinted style user color (hex, e.g. "#1e3a5f")
 /// @param opacity Base opacity (0.0–1.0)
@@ -33,11 +53,10 @@ void removeBackgroundFromWindow(QWindow *window);
 /// @param useSystemColor If true (Tinted), use system Header color instead of tintColorHex
 QColor computeBackgroundColor(BackgroundStyleType type, const QString &tintColorHex, qreal opacity, bool useAccentColor = false, bool useSystemColor = false);
 
-/// Whether the given style uses blur behind.
-bool styleUsesBlur(BackgroundStyleType type);
-
 /// Whether the given style uses blur behind, counting the optional
-/// frosted-glass blur of the Tinted style.
+/// frosted-glass blur of the Tinted style. The switch is a required
+/// argument: a caller that forgets it silently treats Tinted glass as
+/// unblurred and stops following the panel with the blur region.
 bool styleUsesBlur(BackgroundStyleType type, bool tintedBlur);
 
 /// Whether the given style is available on this system.

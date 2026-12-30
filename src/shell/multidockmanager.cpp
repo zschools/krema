@@ -3,6 +3,8 @@
 
 #include "multidockmanager.h"
 
+#include "attentionreveal.h"
+
 #include "outputordermonitor.h"
 
 #include "config/screensettings.h"
@@ -27,7 +29,7 @@
 #include <algorithm>
 #include <utility>
 
-Q_LOGGING_CATEGORY(lcMultiDock, "krema.shell.multidock")
+Q_LOGGING_CATEGORY(lcMultiDock, "krema.shell.multidock", QtInfoMsg)
 
 namespace krema
 {
@@ -62,9 +64,30 @@ MultiDockManager::MultiDockManager(KremaSettings *settings, DockModel *model, No
             reconcileSelectedScreens();
         }
     });
+
+    // The Trash is moved on the dock and in Settings.
+    connect(m_model, &DockModel::trashMoved, this, [this] {
+        m_settingsWindow->adoptFromDock(QStringLiteral("TrashSlot"), m_model->trashSlot());
+    });
+    connect(m_settings, &KremaSettings::TrashSlotChanged, this, [this] {
+        m_model->setTrashSlot(m_settings->trashSlot());
+    });
 }
 
 MultiDockManager::~MultiDockManager() = default;
+
+void MultiDockManager::setAttentionReveal(AttentionReveal *reveal)
+{
+    m_attentionReveal = reveal;
+    // Every dock shows the same tasks, so all of them reveal the one that asks.
+    const auto update = [this]() {
+        for (const auto &[screen, shell] : m_shells) {
+            shell->view()->visibilityController()->setAttentionReveal(m_attentionReveal->isRevealing(), m_attentionReveal->pendingApps());
+        }
+    };
+    connect(reveal, &AttentionReveal::revealingChanged, this, update);
+    connect(reveal, &AttentionReveal::pendingAppsChanged, this, update);
+}
 
 void MultiDockManager::initialize()
 {
@@ -86,6 +109,11 @@ void MultiDockManager::setMonitorMode(MonitorMode mode)
     if (m_initialized) {
         applyMode();
     }
+}
+
+void MultiDockManager::showSettings()
+{
+    m_settingsWindow->show();
 }
 
 DockShell *MultiDockManager::primaryShell() const
@@ -281,6 +309,12 @@ DockShell *MultiDockManager::createShellForScreen(QScreen *screen)
     auto visibilityMode = static_cast<DockPlatform::VisibilityMode>(screenSettings->visibilityMode());
     shell->initialize(edge, visibilityMode);
 
+    if (m_attentionReveal) {
+        auto *visibility = shell->view()->visibilityController();
+        visibility->setAttentionReveal(m_attentionReveal->isRevealing(), m_attentionReveal->pendingApps());
+        connect(visibility, &DockVisibilityController::attentionDismissed, m_attentionReveal, &AttentionReveal::dismiss);
+    }
+
     // Forward pinned launcher changes from this shell to the manager-level signal
     connect(shell->actions(), &DockActions::pinnedLaunchersChanged, this, &MultiDockManager::pinnedLaunchersChanged);
 
@@ -295,6 +329,11 @@ void MultiDockManager::destroyShellForScreen(QScreen *screen)
     if (m_pendingScreen == screen) {
         m_followActiveDebounce.stop();
         m_pendingScreen = nullptr;
+    }
+    // A debounced follow-active switch can still run before the topology update
+    // picks a new active screen; the removed QScreen is gone by then.
+    if (m_activeScreen == screen) {
+        m_activeScreen = nullptr;
     }
     if (auto it = m_shells.find(screen); it != m_shells.end()) {
         qCInfo(lcMultiDock) << "Destroying dock shell for screen:" << screen->name();
@@ -359,6 +398,11 @@ void MultiDockManager::setupFollowActive()
             });
             connect(edgeTriggerPtr, &EdgeTrigger::hoveredChanged, this, [this, screen = screen](bool hovered) {
                 onEdgeTriggerHovered(screen, hovered);
+            });
+            // Only Trash is a reason to bring up a dock with a dragged file.
+            edgeTriggerPtr->setFollowsDrags(m_settings->showTrash() && TrashManager::isAvailable());
+            connect(m_settings, &KremaSettings::ShowTrashChanged, edgeTriggerPtr, [this, edgeTriggerPtr]() {
+                edgeTriggerPtr->setFollowsDrags(m_settings->showTrash() && TrashManager::isAvailable());
             });
             m_edgeTriggers.emplace(screen, std::move(edgeTrigger));
         }
@@ -475,11 +519,7 @@ void MultiDockManager::setShellVisible(DockShell *shell, bool visible)
 
     // hide() unmaps the layer surface, which releases its exclusive zone;
     // show() recreates it with the zone of the current visibility mode.
-    if (visible) {
-        shell->view()->show();
-    } else {
-        shell->view()->hide();
-    }
+    shell->view()->setShown(visible);
 }
 
 void MultiDockManager::onScreenAdded(QScreen *screen)

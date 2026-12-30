@@ -3,11 +3,13 @@
 
 #pragma once
 
+#include <QColor>
 #include <QList>
 #include <QObject>
 #include <QPointer>
 #include <QSize>
 #include <QSizeF>
+#include <QStringList>
 #include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
@@ -21,12 +23,14 @@ class QScreen;
 namespace krema
 {
 
+class SettingsHistory;
+
 /**
  * Settings dialog window.
  *
  * Creates the window from SettingsDialog.qml (a sidebar of pages next to the
- * selected page) on every open and destroys it once it is closed. The QML
- * engine and the compiled component are kept for faster reopening.
+ * selected page) on every open and destroys it, together with its QML engine,
+ * once it is closed: they take more memory than the rest of the dock.
  *
  * One instance serves every dock and must outlive dock shells: settings
  * handlers (e.g. Monitor mode) rebuild the shells while they are running.
@@ -36,13 +40,47 @@ class SettingsWindow : public QObject
     Q_OBJECT
 
     Q_PROPERTY(QVariantList availableScreens READ availableScreens NOTIFY availableScreensChanged)
+    /// Screens with a dock whose MaxZoomFactor is overridden: maps with their
+    /// name and factor.
+    Q_PROPERTY(QVariantList zoomOverrides READ zoomOverrides NOTIFY zoomOverridesChanged)
+    /// Highest MaxZoomFactor that krema.kcfg allows.
+    Q_PROPERTY(qreal highestZoomFactor READ highestZoomFactor CONSTANT)
     Q_PROPERTY(bool hasSelectedMonitorFallback READ hasSelectedMonitorFallback NOTIFY hasSelectedMonitorFallbackChanged)
-    /// Current Plasma wallpaper image of the primary screen (empty if unknown).
+    /// Current Plasma wallpaper of the primary screen (empty if unknown), as an
+    /// image:// URL. Kept decoded while the window is open: an Image with
+    /// PreserveAspectCrop and no sourceSize shows it at once.
     Q_PROPERTY(QUrl wallpaperUrl READ wallpaperUrl NOTIFY wallpaperUrlChanged)
     /// Width / height of the primary screen (16/9 when unknown).
     Q_PROPERTY(qreal screenAspect READ screenAspect NOTIFY screenGeometryChanged)
     /// Logical size of the primary screen (1920x1080 when unknown).
     Q_PROPERTY(QSizeF screenSize READ screenSize NOTIFY screenGeometryChanged)
+    /// The user's pinned apps padded with common ones, for settings previews:
+    /// {icon, fallback, name, state, badge, padding, launcher}. `launcher` is
+    /// the position among the pinned launchers, -1 for the padding.
+    Q_PROPERTY(QVariantList previewApps READ previewApps NOTIFY previewAppsChanged)
+    /// The same for a picture of the whole dock: every pinned app, then a few
+    /// others that are only running.
+    Q_PROPERTY(bool trashAvailable READ trashAvailable CONSTANT)
+    Q_PROPERTY(QVariantList dockApps READ dockApps NOTIFY previewAppsChanged)
+    /// Opaque base colours of the live dock's panel: the system panel colour
+    /// and the accent colour. Current while the window is open.
+    Q_PROPERTY(QColor systemPanelColor READ systemPanelColor NOTIFY panelColorsChanged)
+    Q_PROPERTY(QColor accentPanelColor READ accentPanelColor NOTIFY panelColorsChanged)
+    /// The custom border color as the dock draws it (Header color when the
+    /// stored value is invalid).
+    Q_PROPERTY(QColor customBorderColor READ customBorderColor NOTIFY panelColorsChanged)
+    /// Colours picked in any ColorPopover since Krema started, latest first,
+    /// as colour strings.
+    Q_PROPERTY(QStringList recentColors READ recentColors NOTIFY recentColorsChanged)
+    /// Undo history of the open window. The keys are the kcfg names of the
+    /// settings the next step changes.
+    Q_PROPERTY(bool canUndo READ canUndo NOTIFY canUndoChanged)
+    Q_PROPERTY(bool canRedo READ canRedo NOTIFY canRedoChanged)
+    Q_PROPERTY(QStringList undoKeys READ undoKeys NOTIFY undoKeysChanged)
+    Q_PROPERTY(QStringList redoKeys READ redoKeys NOTIFY redoKeysChanged)
+    /// Increments on every settings change; bind to it to re-evaluate
+    /// isDefault().
+    Q_PROPERTY(int revision READ revision NOTIFY revisionChanged)
 
 public:
     explicit SettingsWindow(KremaSettings *settings, QObject *parent = nullptr);
@@ -61,10 +99,35 @@ public:
     /// Value-only output rows: name, label, available and primary. Saved
     /// disconnected selections remain present until the user removes them.
     [[nodiscard]] QVariantList availableScreens() const;
+    [[nodiscard]] QVariantList zoomOverrides() const;
+    [[nodiscard]] qreal highestZoomFactor() const;
     [[nodiscard]] bool hasSelectedMonitorFallback() const;
     [[nodiscard]] QUrl wallpaperUrl() const;
     [[nodiscard]] qreal screenAspect() const;
     [[nodiscard]] QSizeF screenSize() const;
+    [[nodiscard]] QVariantList previewApps() const;
+    [[nodiscard]] QVariantList dockApps() const;
+    [[nodiscard]] bool trashAvailable() const;
+    [[nodiscard]] QColor systemPanelColor() const;
+    [[nodiscard]] QColor accentPanelColor() const;
+    [[nodiscard]] QColor customBorderColor() const;
+    [[nodiscard]] QStringList recentColors() const;
+    [[nodiscard]] bool canUndo() const;
+    [[nodiscard]] bool canRedo() const;
+    [[nodiscard]] QStringList undoKeys() const;
+    [[nodiscard]] QStringList redoKeys() const;
+    [[nodiscard]] int revision() const;
+
+    /// Puts @p color in front of recentColors.
+    Q_INVOKABLE void rememberColor(const QString &color);
+    /// Stores a setting changed on the dock itself (see SettingsHistory::adopt).
+    void adoptFromDock(const QString &key, const QVariant &value);
+    Q_INVOKABLE void undo();
+    Q_INVOKABLE void redo();
+    /// Reset settings (kcfg names) to their defaults as one undo step.
+    Q_INVOKABLE void restoreDefaults(const QStringList &keys);
+    /// Whether all of the settings (kcfg names) have their default value.
+    Q_INVOKABLE bool isDefault(const QStringList &keys) const;
 
     /// Check if a background style is available on this system (for settings
     /// QML).
@@ -73,7 +136,8 @@ public:
     /// Zoom layout for settings previews (MiniDock), identical to
     /// DockView::zoomLayout (see krema::computeDockZoom).
     /// @p style is a krema::ZoomStyle int (0=Parabolic, 1=InPlace);
-    /// unknown values fall back to Parabolic. @p boundary is the first item
+    /// unknown values fall back to Parabolic. @p spread is the Gaussian width
+    /// of the zoom curve in icon sizes. @p boundary is the first item
     /// in the second zone, or -1 when no separator is present. @p boundaryGap
     /// is the fixed extra primary-axis gap inserted before it.
     /// minEdge/maxEdge bound the grown background (pass -Infinity/Infinity for
@@ -90,6 +154,7 @@ public:
                                        qreal restBackgroundEnd,
                                        qreal maxZoomFactor,
                                        int style,
+                                       qreal spread,
                                        bool active,
                                        qreal cursor,
                                        qreal minEdge,
@@ -98,20 +163,40 @@ public:
 Q_SIGNALS:
     void visibleChanged(bool visible);
     void availableScreensChanged();
+    void zoomOverridesChanged();
     void hasSelectedMonitorFallbackChanged();
     void wallpaperUrlChanged();
     void screenGeometryChanged();
+    void previewAppsChanged();
+    void panelColorsChanged();
+    void recentColorsChanged();
+    void canUndoChanged();
+    void canRedoChanged();
+    void undoKeysChanged();
+    void redoKeysChanged();
+    void revisionChanged();
+
+protected:
+    /// Watches the application for palette changes while the window is open.
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
     void open(const QString &defaultModule);
     QQuickWindow *createWindow(const QString &defaultModule);
     void onWindowHidden(QQuickWindow *win);
+    /// Drops the QML engine once no settings window uses it.
+    void releaseEngine();
     void watchScreen(QScreen *screen);
     void updateAvailableScreens();
+    void updateZoomOverrides();
     void updateScreenGeometry();
     void updateWallpaper();
+    void keepWallpaperWarm(QQuickWindow *win);
+    void updatePreviewApps();
+    void updatePanelColors();
 
     KremaSettings *m_settings;
+    SettingsHistory *m_history;
     QQmlEngine *m_engine = nullptr;
     QQmlComponent *m_component = nullptr;
     // The open window, if any.
@@ -119,9 +204,15 @@ private:
     // Closed windows whose deferred deletion has not run yet.
     QList<QPointer<QQuickWindow>> m_closedWindows;
     QVariantList m_availableScreens;
+    QStringList m_recentColors;
+    QVariantList m_zoomOverrides;
     bool m_hasSelectedMonitorFallback = false;
     bool m_visible = false;
     QUrl m_wallpaperUrl;
+    QVariantList m_previewApps;
+    QVariantList m_dockApps;
+    QColor m_systemPanelColor;
+    QColor m_accentPanelColor;
     QSizeF m_screenSize;
     // Device pixels of the primary screen, for picking the wallpaper size.
     QSize m_screenPixels;
