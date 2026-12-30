@@ -7,7 +7,9 @@
 
 #include <QPointer>
 #include <QScreen>
+#include <QTimer>
 
+#include <functional>
 #include <memory>
 
 namespace LayerShellQt
@@ -19,6 +21,44 @@ namespace krema
 {
 
 /**
+ * Publish @p window's pending double-buffered Wayland state (input region,
+ * layer-shell state) without racing its renderer.
+ *
+ * An exposed Qt Quick window renders on the scene-graph render thread, and
+ * the graphics driver (EGL / Vulkan WSI) commits its wl_surface inside the
+ * buffer swap, together with the attach and explicit-sync requests of that
+ * frame. A commit from any other thread can land in the middle of that
+ * sequence; with linux-drm-syncobj the compositor then disconnects the client
+ * (protocol error, the app exits). Such a window therefore gets a new frame
+ * instead, and that frame's swap commits the pending state.
+ *
+ * A raster window, or a Qt Quick window that is not exposed (the threaded
+ * render loop finishes the in-flight frame while the window handles its loss
+ * of exposure, before other GUI code runs), has no swap in progress; its
+ * surface is committed right away.
+ */
+void publishSurfaceState(QWindow *window);
+
+/**
+ * Publish @p window's pending Wayland state now, for state that must reach
+ * the compositor before the window's next frame (e.g. a popup's input region,
+ * which KWin needs before the popup appears under a resting pointer).
+ *
+ * For an exposed Qt Quick window the render thread is held between two frames
+ * (QQuickWindow::scheduleRenderJob) while the GUI thread commits, so the
+ * commit cannot land inside a buffer swap. Prefer publishSurfaceState: a
+ * commit outside the swap is outside the driver's frame pacing.
+ */
+void commitSurfaceNow(QWindow *window);
+
+/**
+ * Call @p done on the GUI thread once every event the compositor sent for the
+ * requests made so far has arrived, and Qt has updated QWindow::isActive().
+ * Never blocks. Not called if @p context is destroyed first.
+ */
+void afterCompositorCaughtUp(QObject *context, std::function<void()> done);
+
+/**
  * Wayland implementation of DockPlatform using LayerShellQt.
  *
  * Uses the wlr-layer-shell protocol to position the dock at a screen edge,
@@ -28,6 +68,7 @@ class WaylandDockPlatform : public DockPlatform
 {
 public:
     WaylandDockPlatform();
+    ~WaylandDockPlatform() override;
 
     void setupWindow(QWindow *window) override;
     void setScreen(QScreen *screen) override;
@@ -48,6 +89,11 @@ private:
     void createProbe();
     void destroyProbe();
     void showProbe();
+    /// Second half of reassertReservation(): recreate the probe (or re-apply
+    /// the dock zone) after the reservation has been visibly dropped.
+    void finishReassertReservation();
+    /// Abandon a pending split reassert; the caller applies the new state.
+    void cancelReassertReservation();
 
     LayerShellQt::Window *m_layerWindow = nullptr;
     QWindow *m_window = nullptr;
@@ -67,6 +113,11 @@ private:
     bool m_probeOwnsReservation = false;
     /// Suppress lifecycle callbacks while deliberately replacing the probe surface.
     bool m_probeResetting = false;
+    /// A split reassert is holding the reservation dropped until the timer
+    /// recreates the probe; applyExclusiveZone() must not hand the zone to
+    /// the dock surface meanwhile, or KWin sees no net strut change.
+    bool m_reservationReassertPending = false;
+    QTimer m_reassertTimer;
 };
 
 } // namespace krema

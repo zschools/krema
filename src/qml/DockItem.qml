@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Krema Contributors
 
 import QtQuick
-import QtQuick.Controls as QQC2
 import QtQuick.Effects
 import org.kde.kirigami as Kirigami
 import com.bhyoo.krema 1.0
@@ -13,12 +12,16 @@ import com.bhyoo.krema 1.0
  * Handles parabolic zoom calculation and displays the application icon
  * with status indicators beneath.
  */
-Item {
+DockCell {
     id: dockItem
 
     // Properties set by the Repeater delegate
     required property int index
     required property var model
+    /// Shows a background player (BackgroundApps), not a task.
+    readonly property bool isBackground: model.IsBackground ?? false
+
+    readonly property bool isTrash: model.IsTrash ?? false
 
     // Display name for tooltip (readable by parent)
     readonly property string displayName: model.display || ""
@@ -26,11 +29,13 @@ Item {
     // Accessible description for screen readers (state summary)
     readonly property string accessibleDescription: {
         let parts = []
+        if (isTrash) parts.push(DockModel.trash.empty ? i18nc("@info trash state", "Empty") : i18nc("@info trash state", "Contains items"))
         if (DockModel.isPinned(index)) parts.push(i18n("Pinned"))
         if (model.IsActive) parts.push(i18n("Active"))
         if (model.IsMinimized) parts.push(i18n("Minimized"))
-        let count = model.ChildCount || 0
-        if (count > 1) parts.push(i18n("%1 windows", count))
+        // A lone window is announced only where the dock shows its count.
+        if (_windowCount > (_countsWindows ? 0 : 1))
+            parts.push(i18np("%1 window", "%1 windows", _windowCount))
         if (launching) parts.push(i18n("Starting"))
         if (_isDemandingAttention) parts.push(i18n("Attention requested"))
         if (_badgeCount > 0) {
@@ -44,6 +49,8 @@ Item {
             parts.push(_sniToolTipTitle)
         if (_sniToolTipSubTitle.length > 0)
             parts.push(_sniToolTipSubTitle)
+        if (_audioState !== 0)
+            parts.push(_audioState === 2 ? i18n("Audio muted") : i18n("Playing audio"))
         return parts.join(", ")
     }
 
@@ -145,6 +152,29 @@ Item {
                         NotificationTracker.sniChatMentionCount(_appId))
     }
 
+    // Speaker badge (AppMedia.AudioIndicator): 0=none, 1=playing, 2=muted
+    readonly property int _audioState: {
+        const revision = DockModel.media.revision // re-evaluates the calls below
+        return Decorations.audio.shown
+            ? DockModel.media.audioIndicator(DockModel.windowIds(index), DockModel.launcherUrl(index)) : 0
+    }
+
+    /// Whether @p point (of this item, see pointAt()) is on the speaker badge,
+    /// also while it fades out: a click must not reach the application then.
+    /// main.qml routes clicks; the badge itself takes no input.
+    function badgeAt(point) {
+        return decorations.audioAt(point)
+    }
+
+    /// Mute or unmute the application. False when there is nothing to mute.
+    function toggleMute() {
+        if (_audioState === 0) return false
+        const message = _audioState === 2 ? i18n("Audio unmuted") : i18n("Audio muted")
+        DockModel.media.toggleMute(DockModel.windowIds(index), DockModel.launcherUrl(index))
+        Accessible.announce(message, Accessible.Polite)
+        return true
+    }
+
     // === Persistent notification and chat badge ===
     // Sources: Slack SNI tooltip count (sole authority for Slack), LauncherEntry count, chat mention count, fd.o unread count.
     readonly property int _badgeCount: {
@@ -162,47 +192,6 @@ Item {
         }
         return 0
     }
-    readonly property bool _showNumericOrCountBadge:
-        _badgeCount > 0 && DockSettings.badgeDisplayMode !== 2
-    readonly property bool _showChatStateDot:
-        _badgeCount === 0
-        && (_chatUnreadState === 2
-            || (_chatUnreadState === 1 && DockSettings.badgeDisplayMode !== 2))
-    readonly property bool _showAttentionDot:
-        _isDemandingAttention && !_showNumericOrCountBadge
-    readonly property bool _showBadge:
-        _showNumericOrCountBadge || _showAttentionDot || _showChatStateDot
-    readonly property bool _badgeIsDot:
-        DockSettings.badgeDisplayMode === 1 || !_showNumericOrCountBadge
-
-
-    readonly property bool _badgeOnLeft: DockSettings.badgePosition === 1
-        || (DockSettings.badgePosition === 2 && DockView.edge === 2)
-    readonly property color _badgeBgColor: {
-        if (_chatUnreadState === 2 || (_isDiscordOrVesktopApp && _badgeCount > 0))
-            return Kirigami.Theme.negativeTextColor
-        if (_chatUnreadState === 1)
-            return Kirigami.Theme.linkColor
-        if (DockSettings.badgeUseAccentColor) {
-            return Kirigami.Theme.highlightColor
-        }
-        let str = DockSettings.badgeCustomColor ? DockSettings.badgeCustomColor.trim() : ""
-        if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(str)) {
-            return Qt.color(str)
-        }
-        return Kirigami.Theme.highlightColor
-    }
-    readonly property color _badgeTextColor: {
-        if (_chatUnreadState === 2 || _chatUnreadState === 1 || (_isDiscordOrVesktopApp && _badgeCount > 0))
-            return Kirigami.ColorUtils.brightnessForColor(_badgeBgColor) === Kirigami.ColorUtils.Light
-                ? "#000000" : "#ffffff"
-        if (DockSettings.badgeUseAccentColor)
-            return Kirigami.Theme.highlightedTextColor
-        return Kirigami.ColorUtils.brightnessForColor(_badgeBgColor) === Kirigami.ColorUtils.Light
-            ? "#000000" : "#ffffff"
-    }
-
-
     // === Notification (transient attention) ===
     // Sources: Window.IsDemandingAttention, LauncherEntry urgent, SNI NeedsAttention, badgeCount increase
 
@@ -242,6 +231,14 @@ Item {
         onTriggered: dockItem._animationActive = false
     }
 
+    // The dock is shown for this app. Usually its animation is playing already;
+    // after Do Not Disturb this is what starts it.
+    readonly property bool _revealedForThis: {
+        let _apps = DockVisibility.attentionApps // reactive dependency
+        return DockVisibility.isAttentionPending(_launcherUrl, _appId)
+    }
+    on_RevealedForThisChanged: if (_revealedForThis) _triggerAttention()
+
     // Attention waits for the final launch bounce cycle as well as launching.
     readonly property bool _showAttentionAnim:
         _animationActive && !launching && !bounceAnim.running && DockSettings.attentionAnimation > 0
@@ -272,12 +269,6 @@ Item {
 
     // Blink opacity multiplier (animated by type 6)
     property real _blinkOpacity: 1.0
-    on_BlinkOpacityChanged: {
-        if (_blinkOpacity !== 1.0)
-            console.log("[ANIM-TRACE] _blinkOpacity=" + _blinkOpacity.toFixed(3)
-                + " → iconOpacity=" + iconImage.opacity.toFixed(3)
-                + " for '" + displayName + "'")
-    }
 
     // Dot blink opacity (animated by type 5)
     property real _dotBlinkOpacity: 1.0
@@ -290,12 +281,44 @@ Item {
         || _waitingForWindow
 
     // Drag and drop visual feedback (driven from main.qml)
+    property bool isPressed: false
+    /// Picked up: its slot is empty while DragGhost shows the icon.
     property bool isDragSource: false
+    /// Primary-axis shift that opens and closes the gap for a dragged icon.
+    property real dragShift: 0
+    property bool dragShiftAnimationEnabled: false
+    Behavior on dragShift {
+        enabled: dockItem.dragShiftAnimationEnabled
+        NumberAnimation {
+            duration: Kirigami.Units.longDuration
+            easing.type: Easing.OutCubic
+        }
+    }
+    /// What is left of the way to this slot after a drop changed the order.
+    property real settleShift: 0
+    NumberAnimation {
+        id: settleAnimation
+        target: dockItem
+        property: "settleShift"
+        to: 0
+        duration: Kirigami.Units.longDuration
+        easing.type: Easing.OutCubic
+    }
+    function settleFrom(distance) {
+        settleAnimation.stop()
+        settleShift = distance
+        if (Math.abs(distance) > 0.01) settleAnimation.start()
+    }
+
+    // What DragGhost needs to take over the icon without a visible step
+    readonly property alias iconSource: iconImage.source
+    readonly property alias iconDarkness: iconImage.darkness
+    readonly property real iconOpacity: _desktopOpacity * iconImage.opacity
+    readonly property point iconCentre: Qt.point(iconImage.x + iconImage.width / 2,
+                                                 iconImage.y + iconImage.height / 2)
     property bool isExternalDropTarget: false
 
     // Configuration from DockView
-    property int iconSize: 48
-    property real maxZoomFactor: 1.6
     property int spacing: 4
     // Fixed separator-slot displacement for items in the second zone.
     property real restOffset: 0
@@ -314,6 +337,9 @@ Item {
     // shift of the icon centre from its rest centre (always 0 for InPlace).
     property real zoomScale: 1.0
     property real zoomOffset: 0.0
+    /// Longest an open-windows indicator may be, in its own scale, without
+    /// meeting the neighbour's at the current zoom.
+    property real indicatorPitch: iconSize + spacing - 1
 
     // --- KDE state-driven launch tracking ---
     //
@@ -337,6 +363,10 @@ Item {
     readonly property bool _isStartup: model.IsStartup ?? false
     readonly property bool _isActive: model.IsActive ?? false
     readonly property int _childCount: model.ChildCount || 0
+    // Open windows behind this item (0 for launchers and startup tasks).
+    // ChildCount is 0 for a task that is not a group.
+    readonly property int _windowCount: _isWindow ? (_childCount || 1) : _childCount
+    readonly property bool _countsWindows: Decorations.windows.shown && Decorations.windows.style === Decoration.Number
     // Virtual desktop opacity: mode 1 (DimOtherDesktops) dims icons on other desktops
     // DockModel.currentDesktop is a reactive dependency — triggers re-evaluation on desktop switch
     readonly property bool _isOnCurrentDesktop: {
@@ -344,8 +374,9 @@ Item {
         return DockModel.isOnCurrentDesktop(index)
 
     }
-    opacity: (DockModel.virtualDesktopMode === 1 && !_isOnCurrentDesktop) ? DockSettings.otherDesktopOpacity : 1.0
-    Behavior on opacity { NumberAnimation { duration: 150 } }
+    property real _desktopOpacity: (DockModel.virtualDesktopMode === 1 && !_isOnCurrentDesktop) ? DockSettings.otherDesktopOpacity : 1.0
+    Behavior on _desktopOpacity { NumberAnimation { duration: 150 } }
+    opacity: isDragSource ? 0 : _desktopOpacity
     property int _prevChildCount: 0
 
     property bool _delegateGeometryReady: false
@@ -507,61 +538,33 @@ Item {
     // Rendered zoom state: a direct function of the zoom layout. Both zoom
     // styles ease in/out through main.qml's global zoomAmount, so nothing here
     // animates or retargets per mouse move.
-    readonly property real currentScale: zoomScale
+    currentScale: zoomScale * dropScale
+    // Trash rises towards files about to be dropped on it.
+    property real dropScale: isTrash && isExternalDropTarget ? 1.25 : 1.0
+    Behavior on dropScale {
+        NumberAnimation { duration: Kirigami.Units.shortDuration; easing.type: Easing.OutCubic }
+    }
     readonly property real currentOffset: zoomOffset
-    readonly property real primaryTranslate: currentOffset + restOffset
+    primaryTranslate: currentOffset + restOffset + dragShift + settleShift
 
     Component.onCompleted: {
         _prevChildCount = _childCount
         _delegateGeometryReady = true
         scheduleDelegateGeometryPublication()
-
-        // Debug: log appId for notification matching verification
-        Qt.callLater(function() {
-            if (dockItem._appId.length > 0)
-                console.log("[NOTIF-TRACE] DockItem created: '" + dockItem.displayName + "' appId=" + dockItem._appId)
-        })
     }
 
-    // Fixed space reserved for indicator dots (max dot size + spacing).
-    // Always reserve this space so icon position stays stable when dots appear/disappear.
-    readonly property int _indicatorSpace: 4 + Kirigami.Units.smallSpacing
-
-    // Size: base icon size + fixed indicator space (toward screen edge)
-    width: DockView.isVertical
-        ? (iconSize + _indicatorSpace)
-        : iconSize
-    height: DockView.isVertical
-        ? iconSize
-        : (iconSize + _indicatorSpace)
-
-    // Scaled transform: grow away from the dock edge, then shift along the
-    // primary axis to the zoomed centre. Transforms apply in list order, so the
-    // translation happens after scaling and is not itself scaled.
-    transform: [
-        Scale {
-            origin.x: {
-                switch (DockView.edge) {
-                case 2: return 0           // Left: grow right
-                case 3: return width       // Right: grow left
-                default: return width / 2
-                }
-            }
-            origin.y: {
-                switch (DockView.edge) {
-                case 0: return 0           // Top: grow down
-                case 1: return height      // Bottom: grow up
-                default: return height / 2
-                }
-            }
-            xScale: currentScale
-            yScale: currentScale
-        },
-        Translate {
-            x: DockView.isVertical ? 0 : dockItem.primaryTranslate
-            y: DockView.isVertical ? dockItem.primaryTranslate : 0
-        }
-    ]
+    readonly property bool _bouncing: launching || bounceAnim.running
+    readonly property bool _pulsing: _showAttentionAnim && _attentionType === 3
+    readonly property real _pulseScale: 1.15
+    animationReach: _bouncing ? Math.abs(_bounceTarget)
+        : _showAttentionAnim && _attentionType === 1 ? Math.abs(_attentionBounceTarget)
+        : _pulsing ? iconSize * (_pulseScale - 1) / 2
+        : 0
+    // These run with every frame of the animation.
+    drawnSwell: _pulsing ? iconSize * (attentionScaleT.xScale - 1) / 2 : 0
+    drawnReach: animationReach <= 0 ? 0
+        : drawnSwell + Math.abs(DockView.isVertical ? bounceTranslate.x + attentionBounceT.x
+                                                    : bounceTranslate.y + attentionBounceT.y)
 
     // Keyboard focus ring
     Rectangle {
@@ -578,8 +581,11 @@ Item {
     }
 
     // Application icon
-    Image {
+    DockIcon {
         id: iconImage
+        name: dockItem.displayName
+        darkness: dockItem.isPressed ? 0.4 : 0
+        Behavior on darkness { NumberAnimation { duration: Kirigami.Units.shortDuration } }
         // Anchors set via states below (iconAnchorStates)
         width: iconSize
         height: iconSize
@@ -604,8 +610,7 @@ Item {
             }
             return ""
         }
-        sourceSize: Qt.size(Math.ceil(iconSize * maxZoomFactor), Math.ceil(iconSize * maxZoomFactor))
-        smooth: true
+        pixels: dockItem.iconPixels
 
         // Transforms: launch bounce + attention animations
         transform: [
@@ -623,43 +628,13 @@ Item {
             }
         ]
 
-        // Highlight for active window / drag source dimming (× blink for type 6)
-        opacity: {
-            let base
-            if (dockItem.isDragSource) base = 0.3
-            else if (dockItem.model.IsActive) base = DockSettings.iconOpacityActive
-            else if (dockItem.model.IsMinimized) base = DockSettings.iconOpacityMinimized
-            else base = DockSettings.iconOpacityInactive
-            return base * dockItem._blinkOpacity
-        }
-
-        Behavior on opacity {
-            // Disable during blink animation — rapid _blinkOpacity changes cause
-            // the Behavior to restart every frame, preventing opacity from changing.
-            enabled: !blinkAnim.running
+        // Highlight for active window (× blink for type 6)
+        opacity: dockItem.opaqueWhenLarge(stateOpacity) * dockItem._blinkOpacity
+        property real stateOpacity: dockItem.model.IsActive ? DockSettings.iconOpacityActive
+            : dockItem.model.IsMinimized ? DockSettings.iconOpacityMinimized
+            : DockSettings.iconOpacityInactive
+        Behavior on stateOpacity {
             NumberAnimation { duration: Kirigami.Units.shortDuration }
-        }
-
-        // Fallback placeholder when icon is not available
-        Rectangle {
-            id: iconPlaceholder
-            anchors.fill: parent
-            radius: Kirigami.Units.largeSpacing
-            color: Kirigami.Theme.highlightColor
-            visible: iconImage.status !== Image.Ready
-            Accessible.ignored: true
-
-            QQC2.Label {
-                anchors.centerIn: parent
-                text: {
-                    let name = dockItem.model.display || ""
-                    return name.length > 0 ? name[0].toUpperCase() : "?"
-                }
-                font.pixelSize: iconSize * 0.4
-                font.bold: true
-                color: Kirigami.Theme.highlightedTextColor
-                Accessible.ignored: true
-            }
         }
 
         states: [
@@ -742,147 +717,15 @@ Item {
         }
     }
 
-    // Badge overlay (LauncherEntry, chat mentions, and WatchedNotifications)
-    Rectangle {
-        id: badge
-        objectName: "badge"
-        z: 2
-        visible: dockItem._showBadge
-        x: {
-            let nom = dockItem._badgeOnLeft
-                ? iconImage.x - width * 0.2
-                : iconImage.x + iconImage.width - width * 0.8
-            let row = dockItem.parent
-            let panel = row ? row.parent : null
-            let surface = (panel && panel.restEdgePos !== undefined) ? panel.parent : null
-            if (!surface || surface.width <= 0 || dockItem.currentScale <= 0) {
-                return nom
-            }
-            let s = dockItem.currentScale
-            let ox = (DockView.edge === 2) ? 0 : ((DockView.edge === 3) ? dockItem.width : dockItem.width / 2)
-            let tx = DockView.isVertical ? 0 : dockItem.primaryTranslate
-            let base = panel.restX + row.x + dockItem.x + tx + ox
-            let minX = ox - base / s
-            let maxX = ox + (surface.width - base) / s - width
-            if (nom >= minX && nom <= maxX) {
-                return nom
-            }
-            if (nom < minX) {
-                let limit = iconImage.x + iconImage.width - width
-                return minX <= limit ? Math.max(nom, minX) : nom
-            }
-            let limit = iconImage.x
-            return maxX >= limit ? Math.min(nom, maxX) : nom
-        }
-        y: {
-            let nom = iconImage.y - height * 0.2
-            let row = dockItem.parent
-            let panel = row ? row.parent : null
-            let surface = (panel && panel.restEdgePos !== undefined) ? panel.parent : null
-            if (!surface || surface.height <= 0 || dockItem.currentScale <= 0) {
-                return nom
-            }
-            let s = dockItem.currentScale
-            let oy = (DockView.edge === 0) ? 0 : ((DockView.edge === 1) ? dockItem.height : dockItem.height / 2)
-            let ty = DockView.isVertical ? dockItem.primaryTranslate : 0
-            let base = panel.restY + row.y + dockItem.y + ty + oy
-            let minY = oy - base / s
-            let maxY = oy + (surface.height - base) / s - height
-            if (nom >= minY && nom <= maxY) {
-                return nom
-            }
-            if (nom < minY) {
-                let limit = iconImage.y + iconImage.height - height
-                return minY <= limit ? Math.max(nom, minY) : nom
-            }
-            let limit = iconImage.y
-            return maxY >= limit ? Math.min(nom, maxY) : nom
-        }
-        width: dockItem._badgeIsDot
-            ? Math.round(iconSize * 0.18)
-            : Math.round(iconSize * 0.38)
-        height: width
-        radius: width / 2
-        color: dockItem._badgeBgColor
-        Accessible.ignored: true
-        readonly property bool isDot: dockItem._badgeIsDot
-
-        layer.enabled: !badge.isDot
-        layer.effect: MultiEffect {
-            shadowEnabled: true
-            shadowColor: Qt.alpha("black", 0.4)
-            shadowBlur: 0.3
-            shadowVerticalOffset: 1
-        }
-
-        QQC2.Label {
-            id: badgeLabel
-            objectName: "badgeLabel"
-            visible: !badge.isDot && dockItem._showNumericOrCountBadge
-            anchors.centerIn: parent
-            text: dockItem._badgeCount > 99 ? "99+" : dockItem._badgeCount.toString()
-            color: dockItem._badgeTextColor
-            font.pixelSize: parent.height * 0.55
-            font.bold: true
-            fontSizeMode: Text.Fit
-            minimumPixelSize: 5
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
-            width: parent.width - 2
-            height: parent.height - 2
-        }
-    }
-    Kirigami.Icon {
-        id: sniBadgeIcon
-        objectName: "sniBadgeIcon"
-        z: 3
-        visible: (dockItem._sniAttentionActive && dockItem._sniAttentionIconName.length > 0)
-                 || (DockSettings.badgeDisplayMode !== 2 && dockItem._sniOverlayIconName.length > 0)
-        source: (dockItem._sniAttentionActive && dockItem._sniAttentionIconName.length > 0)
-                    ? dockItem._sniAttentionIconName : dockItem._sniOverlayIconName
-        width: Math.max(8, Math.round(iconSize * 0.28))
-        height: width
-        x: iconImage.x + iconImage.width - width * 0.8
-        y: iconImage.y + iconImage.height - height * 0.8
-        Accessible.ignored: true
-    }
-
-    // Progress bar (LauncherEntry task progress)
-    Rectangle {
-        id: progressBar
-        objectName: "progressBar"
-        visible: dockItem._progressVisible
-        anchors.bottom: iconImage.bottom
-        anchors.horizontalCenter: iconImage.horizontalCenter
-        anchors.bottomMargin: 2
-        width: iconImage.width * 0.8
-        height: 3
-        radius: 1.5
-        color: Qt.alpha(Kirigami.Theme.backgroundColor, 0.6)
-        Accessible.ignored: true
-
-        Rectangle {
-            objectName: "progressFill"
-            anchors.left: parent.left
-            anchors.top: parent.top
-            anchors.bottom: parent.bottom
-            width: parent.width * dockItem._progress / 100.0
-            radius: parent.radius
-            color: Kirigami.Theme.highlightColor
-
-            Behavior on width {
-                NumberAnimation { duration: Kirigami.Units.shortDuration }
-            }
-        }
-    }
-
     // External drop target highlight (shown when dragging a file over this icon)
     Rectangle {
         anchors.fill: iconImage
         anchors.margins: -Kirigami.Units.smallSpacing
         radius: Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing / 2
-        color: "transparent"
-        border.color: Kirigami.Theme.highlightColor
+        // Behind the icon. focusColor keeps its strength in the never-focused dock.
+        z: -1
+        color: dockItem.isTrash ? Qt.alpha(Kirigami.Theme.focusColor, 0.35) : "transparent"
+        border.color: Kirigami.Theme.focusColor
         border.width: 2
         visible: dockItem.isExternalDropTarget
         opacity: 0.9
@@ -999,7 +842,7 @@ Item {
         loops: Animation.Infinite
         NumberAnimation {
             target: attentionScaleT; property: "xScale"
-            to: 1.15; duration: 600; easing.type: Easing.InOutSine
+            to: dockItem._pulseScale; duration: 600; easing.type: Easing.InOutSine
         }
         NumberAnimation {
             target: attentionScaleT; property: "xScale"
@@ -1012,7 +855,7 @@ Item {
 
     // Type 5: DotColor — animation on _dotBlinkOpacity
     SequentialAnimation {
-        running: dockItem._showAttentionAnim && dockItem._attentionType === 5
+        running: decorations.dotAttention
         loops: Animation.Infinite
         NumberAnimation {
             target: dockItem; property: "_dotBlinkOpacity"
@@ -1062,124 +905,96 @@ Item {
         }
     }
 
-    // Status indicator dots (toward screen edge)
-    // Uses States + AnchorChanges for clean runtime edge switching.
-    Flow {
-        id: indicatorRow
-        flow: DockView.isVertical ? Flow.TopToBottom : Flow.LeftToRight
-        spacing: Kirigami.Units.smallSpacing
-        Accessible.ignored: true
+    // Badges, running indicator and progress, each in the slot the user gave it.
+    DecorationLayer {
+        id: decorations
 
-        // Margin compensation for icon padding from iconScale
-        property real _iconPaddingCompensation: iconImage.height * (1.0 - DockSettings.iconScale) / 2.0
-        readonly property real _dotSecondaryMargin: Math.round((dockItem._indicatorSpace - (dockItem.model.IsActive ? 4 : 3)) / 2)
+        // Nothing to blink where the open windows are hidden or there are none.
+        readonly property bool dotAttention: dockItem._showAttentionAnim && dockItem._attentionType === 5
+            && windows > 0 && Decorations.windows.shown
 
-        states: [
-            State {
-                name: "bottom"
-                when: DockView.edge === 1
-                AnchorChanges {
-                    target: indicatorRow
-                    anchors.top: iconImage.bottom
-                    anchors.bottom: undefined
-                    anchors.left: undefined
-                    anchors.right: undefined
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    anchors.verticalCenter: undefined
-                }
-                PropertyChanges {
-                    target: indicatorRow
-                    anchors.topMargin: indicatorRow._dotSecondaryMargin - indicatorRow._iconPaddingCompensation
-                }
-            },
-            State {
-                name: "top"
-                when: DockView.edge === 0
-                AnchorChanges {
-                    target: indicatorRow
-                    anchors.top: undefined
-                    anchors.bottom: iconImage.top
-                    anchors.left: undefined
-                    anchors.right: undefined
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    anchors.verticalCenter: undefined
-                }
-                PropertyChanges {
-                    target: indicatorRow
-                    anchors.bottomMargin: indicatorRow._dotSecondaryMargin - indicatorRow._iconPaddingCompensation
-                }
-            },
-            State {
-                name: "left"
-                when: DockView.edge === 2
-                AnchorChanges {
-                    target: indicatorRow
-                    anchors.top: undefined
-                    anchors.bottom: undefined
-                    anchors.left: undefined
-                    anchors.right: iconImage.left
-                    anchors.horizontalCenter: undefined
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-                PropertyChanges {
-                    target: indicatorRow
-                    anchors.rightMargin: indicatorRow._dotSecondaryMargin - indicatorRow._iconPaddingCompensation
-                }
-            },
-            State {
-                name: "right"
-                when: DockView.edge === 3
-                AnchorChanges {
-                    target: indicatorRow
-                    anchors.top: undefined
-                    anchors.bottom: undefined
-                    anchors.left: iconImage.right
-                    anchors.right: undefined
-                    anchors.horizontalCenter: undefined
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-                PropertyChanges {
-                    target: indicatorRow
-                    anchors.leftMargin: indicatorRow._dotSecondaryMargin - indicatorRow._iconPaddingCompensation
-                }
-            }
-        ]
+        readonly property Item _row: dockItem.parent
+        readonly property Item _panel: _row?.parent?.restEdgePos !== undefined ? _row.parent : null
+        readonly property Item _surface: _panel && _panel.parent.width > 0 && _panel.parent.height > 0 ? _panel.parent : null
 
-        Repeater {
-            // Show dots based on window count (max 3)
-            model: {
-                if (!dockItem.model.IsWindow) return 0
-                let count = dockItem.model.ChildCount || 1
-                return Math.min(count, 3)
-            }
+        // Across the dock, the arrangement itself keeps to the surface, at any
+        // zoom: from rest geometry only.
+        readonly property real _behindRest: !_surface ? 0
+            : DockView.edge === 0 ? _panel.restY + _row.y + dockItem.y
+            : DockView.edge === 1 ? _surface.height - _panel.restY - _row.y - dockItem.y - dockItem.height
+            : DockView.edge === 2 ? _panel.restX + _row.x + dockItem.x
+            : _surface.width - _panel.restX - _row.x - dockItem.x - dockItem.width
+        edgeRoom: !_surface ? Infinity
+            : Math.max(0, _behindRest + dockItem.secondaryExtent(maxZoom) - iconSize * maxZoom) / maxZoom
+        // They bounce along with the icon and are scaled like it. A launch
+        // counts only while it lasts, so that it costs no room at rest.
+        readonly property real _travel: Math.max(dockItem._attentionType === 1 ? Math.abs(dockItem._attentionBounceTarget) : 0,
+                                                 dockItem._bouncing ? Math.abs(dockItem._bounceTarget) : 0)
+        awayRoom: !_surface ? Infinity
+            : Math.max(0, ((DockView.isVertical ? _surface.width : _surface.height)
+                           - _behindRest - dockItem.secondaryExtent(maxZoom)) / maxZoom - _travel)
 
-            Rectangle {
-                width: dockItem.model.IsActive ? 4 : 3
-                height: width
-                radius: width / 2
-                // Attention dots always use the theme's negative color.
-                // Otherwise custom indicator colors (Panel Style) win when
-                // enabled, split by active vs inactive window; without them
-                // the dots follow the theme text color as before.
-                color: (dockItem._showAttentionAnim && dockItem._attentionType === 5)
-                       ? Kirigami.Theme.negativeTextColor
-                       : DockSettings.useCustomIndicatorColors
-                         ? (dockItem.model.IsActive ? DockSettings.indicatorActiveColor
-                                                    : DockSettings.indicatorInactiveColor)
-                         : Kirigami.Theme.textColor
-                opacity: (dockItem._showAttentionAnim && dockItem._attentionType === 5)
-                         ? dockItem._dotBlinkOpacity
-                         : (dockItem.model.IsMinimized ? 0.4 : 0.8)
+        // Along the dock it moves to stay inside. Following the zoom costs a
+        // few evaluations per frame, so only icons with something that hangs
+        // over an end do.
+        readonly property bool _follows: overhanging && _surface !== null && dockItem.currentScale > 0
+        readonly property real _base: !_follows ? 0
+            : (DockView.isVertical ? _panel.restY + _row.y + dockItem.y + dockItem._originY
+                                   : _panel.restX + _row.x + dockItem.x + dockItem._originX) + dockItem.primaryTranslate
+        readonly property real _origin: DockView.isVertical ? dockItem._originY : dockItem._originX
 
-                Behavior on color {
-                    ColorAnimation { duration: Kirigami.Units.longDuration }
-                }
-                Behavior on opacity {
-                    enabled: !(dockItem._showAttentionAnim && dockItem._attentionType === 5)
-                    NumberAnimation { duration: Kirigami.Units.shortDuration }
-                }
-            }
-        }
+        z: 1
+        anchors.fill: parent
+        visibleStart: _follows ? _origin - _base / dockItem.currentScale : -Infinity
+        visibleEnd: _follows ? _origin + ((DockView.isVertical ? _surface.height : _surface.width) - _base) / dockItem.currentScale
+                             : Infinity
+        pitch: dockItem.indicatorPitch
+        indicatorScale: dockItem.indicatorScale
+        // What stands around the icon moves with it; the indicator at the
+        // screen edge stays.
+        liftX: bounceTranslate.x + attentionBounceT.x
+        liftY: bounceTranslate.y + attentionBounceT.y
+
+        dotRoom: dockItem.iconSize + dockItem.spacing - Kirigami.Units.smallSpacing
+
+        edge: DockView.edge
+        iconSize: dockItem.iconSize
+        iconScale: DockSettings.iconScale
+        spacing: dockItem.spacing
+        maxZoom: dockItem.maxZoomFactor
+        fractionalScale: DockView.displayScale % 1 !== 0
+        indicatorSpace: dockItem._indicatorSpace
+        // The border, and 1 px clear of it.
+        borderReach: DockSettings.borderEnabled ? DockSettings.borderWidth + 1 : 0
+
+        // Fork: custom indicator colors win when enabled, split by
+        // active vs inactive window; attention dots keep the theme's
+        // negative color (handled in WindowDots).
+        dotInk: DockSettings.useCustomIndicatorColors
+            ? (dockItem._isActive ? DockSettings.indicatorActiveColor
+                                  : DockSettings.indicatorInactiveColor)
+            : Kirigami.Theme.textColor
+        windows: dockItem._isWindow ? dockItem._windowCount : 0
+        active: dockItem._isActive
+        minimized: dockItem.model.IsMinimized ?? false
+        attention: dotAttention
+        blinkOpacity: dotAttention ? dockItem._dotBlinkOpacity : 1.0
+
+        badgeCount: dockItem._badgeCount
+        chatState: dockItem._chatUnreadState
+        urgent: dockItem._isDemandingAttention
+        mention: dockItem._isDiscordOrVesktopApp && dockItem._badgeCount > 0
+
+        statusUrgent: dockItem._sniAttentionActive && dockItem._sniAttentionIconName.length > 0
+        statusIcon: statusUrgent ? dockItem._sniAttentionIconName : dockItem._sniOverlayIconName
+
+        progressVisible: dockItem._progressVisible
+        progress: dockItem._progress
+
+        audio: dockItem._audioState
+        audioName: dockItem.displayName
+        audioInteractive: true
+        onAudioPressed: dockItem.toggleMute()
     }
 
     // Click handling is done in main.qml's dockMouseArea using

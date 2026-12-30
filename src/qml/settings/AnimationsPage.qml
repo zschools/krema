@@ -1,745 +1,695 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Krema Contributors
 
+import QtQml
 import QtQuick
 import QtQuick.Controls as QQC2
 import QtQuick.Effects
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
-import org.kde.kirigamiaddons.formcard as FormCard
 import com.bhyoo.krema 1.0
+import ".."
 
 SettingsPage {
     id: page
 
-    title: i18n("Animations & Badges")
-    subtitle: i18n("How apps demand attention and how notification badges appear on the dock")
-
-    // Option order matches the AttentionAnimation kcfg enum (0..6).
-    readonly property var attentionOptions: [
-        i18n("None"),
-        i18n("Bounce"),
-        i18n("Wiggle"),
-        i18n("Pulse"),
-        i18n("Glow"),
-        i18n("Dot color"),
-        i18n("Blink")
-    ]
-
-    // Option order matches the BadgeDisplayMode kcfg enum (0..2).
-    readonly property var badgeOptions: [
-        i18n("Number"),
-        i18n("Dot"),
-        i18n("Off")
-    ]
-
-    // Option order matches the BadgePosition kcfg enum (0..2).
-    readonly property var badgePositionOptions: [
-        i18n("Top-Right"),
-        i18n("Top-Left"),
-        i18n("Auto (edge-aware)")
-    ]
-
-    readonly property color _sampleBadgeBgColor: {
-        if (DockSettings.badgeUseAccentColor) {
-            return Kirigami.Theme.highlightColor
+    title: i18n("Attention & Badges")
+    subtitle: i18n("How an app calls for you")
+    settingKeys: ["AttentionAnimation", "AttentionAnimationDuration", "WindowDecoration", "BadgeDecoration",
+        "StatusDecoration", "ProgressDecoration", "AudioDecoration"]
+    hint: i18n("Drag a badge to another place, or off the icon to hide it")
+    exactValues: {
+        const rows = [
+            { key: "attentionAnimationDuration", label: i18n("Attention duration"), description: i18n("0 = until seen"),
+              from: 0, to: 60, step: 1, decimals: 0, scale: 1,
+              suffix: i18nc("@label unit, seconds", "s"), enabled: DockSettings.attentionAnimation > 0,
+              disabledReason: i18n("Choose an animation to edit") }
+        ]
+        for (const part of parts) {
+            const decoration = Decorations.at(part.kind)
+            rows.push({ key: part.id + ".size", target: decoration, property: "size",
+                label: i18nc("@label %1 is a kind of badge", "%1: size", part.name),
+                from: 0.7, to: 1.6, step: 0.05, decimals: 0, scale: 100, suffix: i18n("%"),
+                enabled: decoration.shown, disabledReason: i18n("Hidden") })
+            if (decoration.allowsStyle(Decoration.Number)) {
+                rows.push({ key: part.id + ".weight", target: decoration, property: "weight",
+                    label: i18nc("@label %1 is a kind of badge", "%1: font weight", part.name),
+                    from: 100, to: 900, step: 100, decimals: 0, scale: 1,
+                    enabled: decoration.shown && decoration.style === Decoration.Number,
+                    disabledReason: decoration.shown ? i18n("Choose Number to edit") : i18n("Hidden") })
+            }
         }
-        let str = DockSettings.badgeCustomColor ? DockSettings.badgeCustomColor.trim() : ""
-        if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(str)) {
-            return Qt.color(str)
-        }
-        return Kirigami.Theme.highlightColor
-    }
-    readonly property color _sampleBadgeTextColor: {
-        if (DockSettings.badgeUseAccentColor) {
-            return Kirigami.Theme.highlightedTextColor
-        }
-        return Kirigami.ColorUtils.brightnessForColor(_sampleBadgeBgColor) === Kirigami.ColorUtils.Light
-            ? "#000000"
-            : "#ffffff"
+        return rows
     }
 
-    readonly property int pickerColumnWidth: Kirigami.Units.gridUnit * 7
+    /// The decorations, in the order of the Tab key. Every page part that
+    /// lists them takes them from here.
+    readonly property var parts: [
+        { kind: Decoration.Badge, id: "badge", icon: "notifications-symbolic", name: i18n("Notification badge"),
+          about: i18n("Unread notifications, or a dot when the app calls for you") },
+        { kind: Decoration.Windows, id: "windows", icon: "window-symbolic", name: i18n("Open windows"),
+          about: i18n("How many windows the app has open") },
+        { kind: Decoration.Status, id: "status", icon: "mail-unread-symbolic", name: i18n("Tray icon"),
+          about: i18n("The mark the app puts on its icon in the system tray") },
+        { kind: Decoration.Progress, id: "progress", icon: "folder-download-symbolic", name: i18n("Task progress"),
+          about: i18n("Downloads, copies and other running tasks") },
+        { kind: Decoration.Audio, id: "audio", icon: "audio-volume-high-symbolic", name: i18n("Speaker badge"),
+          about: i18n("The app plays sound; click the badge to mute it") }
+    ]
+    /// Kind of the decoration whose controls are shown.
+    property int selected: Decoration.Badge
 
-    // Icon used by every sample on this page; mail naturally carries badges.
-    readonly property string sampleIcon: "internet-mail"
-    readonly property string sampleIconFallback: "applications-internet"
+    // A search result that is on the stage gets selected, too.
+    on_HighlightTargetChanged: {
+        const part = parts.find(entry => entry.name === _highlightName)
+        if (_highlightTarget && part) selected = part.kind
+    }
 
-    // A real theme icon playing one attention animation with the same
-    // timing and look as DockItem.qml. Set `x`/`y`/`width` (height follows
-    // width) to the resting bounds of the icon it stands in for. `edge`
-    // decides the bounce direction away from the screen edge (DockItem's
-    // _bounceProp and _attentionBounceTarget; 14 px for a 48 px icon, scaled
-    // to the sample size) and `baseOpacity` mirrors the window-state opacity
-    // of the icon it covers. `dotBlinkOpacity` is the animated state of the
-    // "Dot color" type — bind it to the sample's running indicator.
-    component AttentionIconSample: Item {
-        id: sample
+    // Animations may run: the window is shown and motion is not reduced.
+    readonly property bool motion: windowActive && Kirigami.Units.longDuration > 0
+
+    // The app is calling right now: the stage and the "Attention duration"
+    // timeline play as one.
+    readonly property bool calling: durationTimeline.playing
+    // "Dot color" has nothing to color while the open windows are hidden.
+    readonly property bool attentionUnseen: DockSettings.attentionAnimation === 5 && !Decorations.windows.shown
+    readonly property int attentionType: attentionUnseen ? 0 : DockSettings.attentionAnimation
+
+    function call() {
+        // play() during a play would stop it.
+        durationTimeline.stop()
+        if (attentionType > 0 && Kirigami.Units.longDuration > 0) {
+            durationTimeline.play()
+        }
+    }
+
+    onAttentionTypeChanged: call()
+    onMotionChanged: if (!motion) durationTimeline.stop()
+    Component.onCompleted: call()
+
+    // The calling app is the user's most colourful one, so that its faint
+    // ghosts read on light and dark tiles. Index into previewApps.
+    property int exampleIndex: 0
+    readonly property Instantiator iconColors: Instantiator {
+        model: SettingsWindow.previewApps
+        onObjectAdded: Qt.callLater(page.pickExample)
+
+        delegate: Kirigami.ImageColors {
+            required property var modelData
+            readonly property real colorfulness: {
+                let sum = 0
+                for (let i = 0; i < palette.length; ++i) {
+                    const c = palette[i].color
+                    sum += palette[i].ratio * (Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b))
+                }
+                return sum
+            }
+
+            source: modelData.icon
+            onColorfulnessChanged: Qt.callLater(page.pickExample)
+        }
+    }
+
+    function pickExample() {
+        const apps = SettingsWindow.previewApps
+        let best = 0
+        let bestScore = -2
+        for (let i = 0; i < apps.length; ++i) {
+            // A terminal's icon is a dark square: only if there is nothing else.
+            const score = /konsole|terminal/i.test(apps[i].icon) ? -1 : (iconColors.objectAt(i)?.colorfulness ?? 0)
+            if (score > bestScore) {
+                best = i
+                bestScore = score
+            }
+        }
+        exampleIndex = best
+    }
+
+    // An odd number of the user's apps, so the calling one is centred; fewer
+    // on a vertical dock, whose length is the stage's short side.
+    readonly property var sampleApps: {
+        const source = SettingsWindow.previewApps
+        if (source.length === 0) {
+            return []
+        }
+        const available = Math.min(3, source.length)
+        const count = available - (available % 2 === 0 ? 1 : 0)
+        const middle = (count - 1) / 2
+        const example = Math.min(exampleIndex, source.length - 1)
+        const shown = source.filter((app, index) => index !== example).slice(0, count - 1)
+        shown.splice(middle, 0, source[example])
+        return shown.map((app, index) => ({
+            icon: app.icon,
+            fallback: app.fallback,
+            name: app.name,
+            padding: app.padding,
+            badge: 0,
+            windows: app.windows ?? 1,
+            // MiniDock gives launchers no running indicator: the stage draws
+            // the calling app's, which "Dot color" recolors.
+            state: index === middle ? "launcher" : app.state
+        }))
+    }
+    readonly property var sampleApp: sampleApps[Math.floor(sampleApps.length / 2)]
+    readonly property string sampleIcon: sampleApp?.icon ?? "internet-mail"
+    readonly property string sampleIconFallback: sampleApp?.fallback ?? "applications-internet"
+
+    // One attention animation. Still, it draws the trace of its motion; it
+    // plays only while hovered or focused.
+    component AttentionCard: ChoiceCard {
+        id: attentionCard
 
         property int animationType: 0
-        property bool playing: false
-        // 0 Top, 1 Bottom, 2 Left, 3 Right (DockSettings.edge order).
-        property int edge: 1
-        property real baseOpacity: 1.0
-        property string iconSource: page.sampleIcon
-        property string iconFallback: page.sampleIconFallback
-        // Blink animation state (DockItem._blinkOpacity).
-        property real blinkOpacity: 1.0
-        // Dot color animation state (DockItem._dotBlinkOpacity).
-        property real dotBlinkOpacity: 1.0
+        readonly property bool playing: page.motion && (hovered || visualFocus)
 
-        readonly property real bounceDistance: width * 14 / 48
-        readonly property bool verticalBounce: edge <= 1
+        previewHeight: Kirigami.Units.gridUnit * 4.5
+        onChosen: DockSettings.attentionAnimation = animationType
 
-        height: width
-        Accessible.ignored: true
-
-        function reset() {
-            bounceT.x = 0
-            bounceT.y = 0
-            rotation = 0
-            scale = 1.0
-            blinkOpacity = 1.0
-            dotBlinkOpacity = 1.0
+        Binding {
+            target: attentionCard
+            property: "checked"
+            value: DockSettings.attentionAnimation === attentionCard.animationType
         }
-        onPlayingChanged: if (!playing) reset()
-        onAnimationTypeChanged: reset()
 
-        transform: Translate { id: bounceT }
+        Item {
+            id: art
 
-        Kirigami.Icon {
-            id: iconImage
+            readonly property real iconSize: Math.round(Math.min(width, height) * 0.5)
+            readonly property bool still: !attentionCard.playing
+
             anchors.fill: parent
-            source: sample.iconSource
-            fallback: sample.iconFallback
-            opacity: sample.baseOpacity * sample.blinkOpacity
-        }
 
-        // Type 4: Glow — the MultiEffect shadow pulse of DockItem's
-        // attentionGlow, anchored on the icon like there.
-        MultiEffect {
-            source: iconImage
-            anchors.fill: iconImage
-            paddingRect: Qt.rect(16, 16, 16, 16)
-            visible: sample.animationType === 4
-            shadowEnabled: true
-            shadowColor: Kirigami.Theme.highlightColor
-            shadowBlur: 0.7
-            shadowScale: 1.12
-            shadowHorizontalOffset: 0
-            shadowVerticalOffset: 0
-            shadowOpacity: 0
+            // Bounce: where the icon has been on its way up.
+            Repeater {
+                model: attentionCard.animationType === 1 && art.still ? 2 : 0
 
-            SequentialAnimation on shadowOpacity {
-                running: sample.playing && sample.animationType === 4
-                loops: Animation.Infinite
-                NumberAnimation { to: 0.85; duration: 800; easing.type: Easing.InOutSine }
-                NumberAnimation { to: 0.15; duration: 800; easing.type: Easing.InOutSine }
-            }
-        }
+                Kirigami.Icon {
+                    required property int index
 
-        // Type 1: Bounce — vertical on the top and bottom edges, horizontal
-        // on the left and right edges (DockItem._bounceProp).
-        SequentialAnimation {
-            running: sample.playing && sample.animationType === 1 && sample.verticalBounce
-            loops: Animation.Infinite
-            onStopped: bounceT.y = 0
-            NumberAnimation { target: bounceT; property: "y"; to: (sample.edge === 0 ? 1 : -1) * sample.bounceDistance; duration: 300; easing.type: Easing.OutQuad }
-            NumberAnimation { target: bounceT; property: "y"; to: 0; duration: 300; easing.type: Easing.InBounce }
-            PauseAnimation { duration: 800 }
-        }
-        SequentialAnimation {
-            running: sample.playing && sample.animationType === 1 && !sample.verticalBounce
-            loops: Animation.Infinite
-            onStopped: bounceT.x = 0
-            NumberAnimation { target: bounceT; property: "x"; to: (sample.edge === 2 ? 1 : -1) * sample.bounceDistance; duration: 300; easing.type: Easing.OutQuad }
-            NumberAnimation { target: bounceT; property: "x"; to: 0; duration: 300; easing.type: Easing.InBounce }
-            PauseAnimation { duration: 800 }
-        }
-
-        // Type 2: Wiggle
-        SequentialAnimation {
-            running: sample.playing && sample.animationType === 2
-            loops: Animation.Infinite
-            onStopped: sample.rotation = 0
-            NumberAnimation { target: sample; property: "rotation"; to: 5; duration: 80; easing.type: Easing.InOutSine }
-            NumberAnimation { target: sample; property: "rotation"; to: -5; duration: 160; easing.type: Easing.InOutSine }
-            NumberAnimation { target: sample; property: "rotation"; to: 3; duration: 120; easing.type: Easing.InOutSine }
-            NumberAnimation { target: sample; property: "rotation"; to: -3; duration: 120; easing.type: Easing.InOutSine }
-            NumberAnimation { target: sample; property: "rotation"; to: 1; duration: 100; easing.type: Easing.InOutSine }
-            NumberAnimation { target: sample; property: "rotation"; to: -1; duration: 100; easing.type: Easing.InOutSine }
-            NumberAnimation { target: sample; property: "rotation"; to: 0; duration: 80; easing.type: Easing.InOutSine }
-            PauseAnimation { duration: 2000 }
-        }
-
-        // Type 3: Pulse
-        SequentialAnimation {
-            running: sample.playing && sample.animationType === 3
-            loops: Animation.Infinite
-            onStopped: sample.scale = 1.0
-            NumberAnimation { target: sample; property: "scale"; to: 1.15; duration: 600; easing.type: Easing.InOutSine }
-            NumberAnimation { target: sample; property: "scale"; to: 1.0; duration: 600; easing.type: Easing.InOutSine }
-            PauseAnimation { duration: 400 }
-        }
-
-        // Type 5: Dot color — animates only the indicator state; the dot is
-        // drawn by the tile or MiniDock the sample belongs to.
-        SequentialAnimation {
-            running: sample.playing && sample.animationType === 5
-            loops: Animation.Infinite
-            onStopped: sample.dotBlinkOpacity = 1.0
-            NumberAnimation { target: sample; property: "dotBlinkOpacity"; to: 0.3; duration: 500; easing.type: Easing.InOutSine }
-            NumberAnimation { target: sample; property: "dotBlinkOpacity"; to: 1.0; duration: 500; easing.type: Easing.InOutSine }
-        }
-
-        // Type 6: Blink
-        SequentialAnimation {
-            running: sample.playing && sample.animationType === 6
-            loops: Animation.Infinite
-            onStopped: sample.blinkOpacity = 1.0
-            NumberAnimation { target: sample; property: "blinkOpacity"; to: 0.2; duration: 400; easing.type: Easing.InOutSine }
-            NumberAnimation { target: sample; property: "blinkOpacity"; to: 1.0; duration: 400; easing.type: Easing.InOutSine }
-        }
-    }
-
-    // A dock strip on the miniature desktop of a picker tile: one rounded
-    // panel at the bottom edge holding a single real icon and its running
-    // indicator, playing `animationType` (AttentionIconSample). The panel
-    // tint mirrors MiniDock's background color (Header color set, or the
-    // accent color when enabled, at the configured opacity).
-    component AttentionTile: DesktopStage {
-        id: tile
-
-        // Attention animation type played by the sample (DockItem codes).
-        property int animationType: 0
-        // Whether the sample animation may loop.
-        property bool playing: false
-
-        elevated: false
-        radius: 0
-        edge: 1
-        active: page.windowActive
-        // Cover the tile with the screen so the wallpaper fills it; the
-        // strip is drawn at a readable size independent of the screen scale.
-        unit: Math.max(width / screenSize.width, height / screenSize.height)
-        Accessible.ignored: true
-
-        Item {
-            id: tileHeaderColors
-            visible: false
-            Kirigami.Theme.colorSet: Kirigami.Theme.Header
-            Kirigami.Theme.inherit: false
-        }
-        Item {
-            id: tileAccentColors
-            visible: false
-            Kirigami.Theme.colorSet: Kirigami.Theme.Selection
-            Kirigami.Theme.inherit: false
-        }
-
-        // Panel strip sized like the dock: icon plus the paddings that
-        // separate it from the screen edge.
-        Rectangle {
-            id: strip
-            readonly property real pad: Kirigami.Units.smallSpacing * 1.5
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.bottom: parent.bottom
-            width: tileSample.width + 2 * pad
-            height: width
-            radius: Math.min(height / 2, Kirigami.Units.cornerRadius * 2)
-            color: Qt.alpha(DockSettings.useAccentColor
-                            ? tileAccentColors.Kirigami.Theme.backgroundColor
-                            : tileHeaderColors.Kirigami.Theme.backgroundColor,
-                            DockSettings.backgroundStyle === 1 ? 0.0 : DockSettings.backgroundOpacity)
-        }
-
-        AttentionIconSample {
-            id: tileSample
-            anchors.horizontalCenter: strip.horizontalCenter
-            anchors.top: strip.top
-            anchors.topMargin: strip.pad
-            width: Math.min(Kirigami.Units.iconSizes.medium, Math.max(16, tile.height * 0.4))
-            edge: tile.edge
-            animationType: tile.animationType
-            playing: tile.playing && tile.active
-        }
-
-        // Running indicator dot under the icon; "Dot color" recolors and
-        // blinks it like DockItem's indicator.
-        Rectangle {
-            anchors.horizontalCenter: strip.horizontalCenter
-            anchors.bottom: strip.bottom
-            anchors.bottomMargin: (strip.pad - height) / 2
-            width: Math.max(2, Math.round(tileSample.width / 10))
-            height: width
-            radius: width / 2
-            color: tileSample.animationType === 5 ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
-            opacity: tileSample.animationType === 5 ? tileSample.dotBlinkOpacity : 0.8
-        }
-    }
-
-    // --- Stage: the desktop with a live dock demanding attention ---
-
-    stage: Component {
-        DesktopStage {
-            id: stage
-
-            readonly property real coverUnit: Math.max(width / screenSize.width, height / screenSize.height)
-
-            Layout.fillWidth: true
-            active: page.windowActive
-            // Zoomed in around the dock like the Icons stage, shrunk when a
-            // tall dock would not fit along its edge.
-            unit: Math.max(coverUnit, Math.min(framingUnit,
-                0.85 * (dock.vertical ? height : width) / dock.restLengthReal))
-
-            Accessible.role: Accessible.Graphic
-            Accessible.name: i18n("Animations and badges preview")
-            Accessible.description: i18n("Sample dock where one icon plays the selected attention animation and another carries the selected badge")
-
-            MiniDock {
-                id: dock
-                unit: stage.unit
-                backdrop: stage.backdrop
-                active: stage.active
-                // Konsole carries the badge (shown in the selected badge
-                // display mode); the magnified middle icon — mail — plays
-                // the attention animation through the overlay below.
-                apps: [
-                    { icon: "org.kde.dolphin", fallback: "system-file-manager", state: "inactive", badge: 0, padding: 1.0 },
-                    { icon: "org.kde.konsole", fallback: "utilities-terminal", state: "inactive", badge: 8, chatUnreadState: 2, chatMentionCount: 8, padding: 1.0 },
-                    { icon: "org.kde.kate", fallback: "accessories-text-editor", state: "minimized", badge: 0, padding: 0.82 },
-                    { icon: page.sampleIcon, fallback: page.sampleIconFallback, state: "active", badge: 0, padding: 1.0 },
-                    { icon: "firefox", fallback: "org.kde.falkon", state: "inactive", badge: 0, padding: 1.0 },
-                    { icon: "systemsettings", fallback: "preferences-system", state: "launcher", badge: 0, padding: 0.88 }
-                ]
-                // The middle icon is magnified as if hovered, so the
-                // attention animation plays at dock-zoom size.
-                hoveredIndex: middleIndex
-                // The overlay below is the only copy of this icon, so a
-                // bounce or blink leaves nothing behind.
-                hiddenIconIndex: attentionIcon.visible ? focusIndex : -1
-            }
-
-            // Sum of positions from `item` up to this item's parent (the
-            // miniature screen) — the same live-positioning trick the
-            // measurement overlay uses, keeping bindings alive while the
-            // icon zooms.
-            function screenPos(item) {
-                let px = 0
-                let py = 0
-                let node = item
-                while (node && node !== stage.desktop) {
-                    px += node.x
-                    py += node.y
-                    node = node.parent
+                    x: tileSample.x
+                    y: tileSample.y - tileSample.bounceDistance * (index + 1) / 2
+                    width: art.iconSize
+                    height: width
+                    roundToIconSize: false
+                    source: page.sampleIcon
+                    fallback: page.sampleIconFallback
+                    opacity: index === 0 ? 0.35 : 0.18
                 }
-                return Qt.point(px, py)
             }
 
-            // Attention overlay: a copy of the focus icon, animated like
-            // DockItem.qml for the selected type, covering the real icon.
+            // Wiggle: both ends of the swing, fanned out from the foot of the
+            // icon because a round icon turned about its centre looks still.
+            Repeater {
+                model: attentionCard.animationType === 2 && art.still ? 2 : 0
+
+                Kirigami.Icon {
+                    required property int index
+
+                    x: tileSample.x
+                    y: tileSample.y
+                    width: art.iconSize
+                    height: width
+                    roundToIconSize: false
+                    transformOrigin: Item.Bottom
+                    rotation: index === 0 ? -26 : 26
+                    source: page.sampleIcon
+                    fallback: page.sampleIconFallback
+                    opacity: 0.4
+                }
+            }
+
+            // Pulse: the icon itself, growing.
+            Repeater {
+                model: attentionCard.animationType === 3 && art.still ? 2 : 0
+
+                Kirigami.Icon {
+                    required property int index
+
+                    anchors.centerIn: tileSample
+                    width: Math.round(art.iconSize * (index === 0 ? 1.45 : 1.22))
+                    height: width
+                    roundToIconSize: false
+                    source: page.sampleIcon
+                    fallback: page.sampleIconFallback
+                    opacity: index === 0 ? 0.22 : 0.35
+                }
+            }
+
             AttentionIconSample {
-                id: attentionIcon
-
-                readonly property Item focusIcon: dock.focusIcon
-                readonly property point focusPos: focusIcon ? stage.screenPos(focusIcon) : Qt.point(0, 0)
-                // MiniDock draws its icon at iconScale (and simulated
-                // internal padding without normalization) inside the cell;
-                // the overlay covers the visible icon, not the cell.
-                readonly property real drawSize: {
-                    if (!focusIcon) {
-                        return 0
-                    }
-                    const padding = dock.iconNormalization ? 1.0 : (dock.apps[dock.focusIndex].padding ?? 1.0)
-                    return focusIcon.width * dock.iconScale * padding
-                }
-                readonly property string focusState: dock.apps[dock.focusIndex].state ?? "launcher"
-
-                visible: focusIcon !== null && drawSize > 0
-                x: focusPos.x + (focusIcon ? (focusIcon.width - drawSize) / 2 : 0)
-                y: focusPos.y + (focusIcon ? (focusIcon.height - drawSize) / 2 : 0)
-                width: drawSize
-
-                baseOpacity: focusState === "active" ? dock.opacityActive
-                    : focusState === "minimized" ? dock.opacityMinimized
-                    : dock.opacityInactive
-                edge: dock.edge
-                animationType: DockSettings.attentionAnimation
-                playing: stage.active
+                id: tileSample
+                iconSource: page.sampleIcon
+                iconFallback: page.sampleIconFallback
+                x: Math.round((art.width - width) / 2)
+                y: Math.round((art.height - height) / 2)
+                width: art.iconSize
+                roundToIconSize: false
+                animationType: attentionCard.animationType
+                playing: attentionCard.playing
+                restGlow: 0.7
+                baseOpacity: animationType === 6 && art.still ? 0.25 : 1.0
             }
 
-            // "Dot color" recolors the focus icon's running indicator: a
-            // negative-colored dot blinking over the slot's own indicator,
-            // mirrored from DockItem's indicator tint and MiniDock's dot
-            // placement between the icon and the screen edge.
-            Rectangle {
-                id: attentionDot
-                readonly property Item slot: dock.focusIcon ? dock.focusIcon.parent : null
-                readonly property point slotPos: slot ? stage.screenPos(slot) : Qt.point(0, 0)
-                readonly property real dotGap: (dock.padPx - width) / 2
+            // Blink: half there, half gone.
+            Item {
+                visible: attentionCard.animationType === 6 && art.still
+                x: tileSample.x
+                y: tileSample.y
+                width: art.iconSize / 2
+                height: art.iconSize
+                clip: true
 
-                visible: slot !== null && DockSettings.attentionAnimation === 5
-                width: Math.max(2, Math.round(dock.iconPx / 10))
+                Kirigami.Icon {
+                    width: art.iconSize
+                    height: width
+                    roundToIconSize: false
+                    source: page.sampleIcon
+                    fallback: page.sampleIconFallback
+                }
+            }
+
+            // Running indicator; "Dot color" recolors and blinks it.
+            WindowCount {
+                visible: Decorations.windows.shown && Decorations.windows.style === Decoration.Number
+                look: Decorations.windows
+                x: Math.round(tileSample.x + (tileSample.width - width) / 2)
+                y: Math.round(tileSample.y + tileSample.height + (art.height - tileSample.y - tileSample.height - height) / 2)
+                iconSize: art.iconSize
+                attention: tileDot.calls
+                blinkOpacity: tileSample.dotBlinkOpacity
+            }
+            Rectangle {
+                id: tileDot
+
+                readonly property bool calls: attentionCard.animationType === 5
+
+                visible: Decorations.windows.shown && Decorations.windows.style === Decoration.Dots
+                anchors.horizontalCenter: tileSample.horizontalCenter
+                y: Math.round(tileSample.y + tileSample.height + (art.height - tileSample.y - tileSample.height - height) / 2)
+                width: Math.max(4, Math.round(art.iconSize / 8))
                 height: width
                 radius: width / 2
-                x: dock.vertical
-                    ? slotPos.x + (dock.edge === 2 ? -dock.padPx + dotGap : (slot ? slot.width : 0) + dotGap)
-                    : slotPos.x + (slot ? (slot.width - width) / 2 : 0)
-                y: dock.vertical
-                    ? slotPos.y + (slot ? (slot.height - height) / 2 : 0)
-                    : slotPos.y + (dock.edge === 0 ? -dock.padPx + dotGap : (slot ? slot.height : 0) + dotGap)
-                color: Kirigami.Theme.negativeTextColor
-                opacity: attentionIcon.dotBlinkOpacity
+                color: calls ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
+                opacity: calls ? tileSample.dotBlinkOpacity : 0.4
+
+                Rectangle {
+                    visible: tileDot.calls
+                    anchors.centerIn: parent
+                    width: parent.width * 2.2
+                    height: width
+                    radius: width / 2
+                    color: Qt.alpha(Kirigami.Theme.negativeTextColor, 0.25)
+                }
             }
         }
     }
 
-    // --- Attention ---
-    FormCard.FormHeader {
-        title: i18n("Attention")
+    // One complete look on a large icon.
+    component LookCard: ChoiceCard {
+        id: lookCard
+
+        /// The DecorationSet the card applies.
+        property var look
+
+        previewHeight: Kirigami.Units.gridUnit * 6
+        onChosen: Decorations.assign(look)
+
+        Binding {
+            target: lookCard
+            property: "checked"
+            // The revision is read to compare again after every change.
+            value: page._settingsRevision >= 0 && Decorations.equals(lookCard.look)
+        }
+
+        Item {
+            anchors.fill: parent
+
+            Item {
+                id: closeUp
+                anchors.centerIn: parent
+                width: Math.round(Math.min(parent.width, parent.height) * 0.64)
+                height: width
+
+                Kirigami.Icon {
+                    anchors.fill: parent
+                    roundToIconSize: false
+                    source: page.sampleIcon
+                    fallback: page.sampleIconFallback
+                }
+                SampleDecorations {
+                    look: lookCard.look
+                    cell: closeUp.width
+                }
+            }
+        }
     }
 
-    FormCard.FormCard {
-        FormCard.AbstractFormDelegate {
-            id: attentionPicker
-            background: null
-            focusPolicy: Qt.NoFocus
-            activeFocusOnTab: false
-            Accessible.role: Accessible.Grouping
-            Accessible.name: i18n("Attention animation")
-            Accessible.description: i18n("Animation when an app demands attention")
+    DecorationSet { id: standardLook }
+    DecorationSet {
+        id: countingLook
+        windows.spec: "style=number"
+        badge.spec: "background=pill"
+        progress.spec: "style=number;slot=top-left"
+        audio.spec: "slot=bottom-left"
+    }
+    DecorationSet {
+        id: calmLook
+        badge.spec: "style=dot"
+        status.spec: "style=urgent"
+        audio.spec: "background=none;size=0.8"
+    }
+    DecorationSet {
+        id: largeLook
+        windows.spec: "style=number;size=1.2"
+        badge.spec: "background=pill;size=1.25"
+        status.spec: "background=circle;size=1.4"
+        progress.spec: "size=1.6"
+        audio.spec: "size=1.2"
+    }
 
-            contentItem: ColumnLayout {
+    stage: Component {
+        Item {
+            id: scene
+
+            // 0 on the full stage, 1 on the small one above scrolled controls.
+            readonly property real closeUp: page._fullStageHeight > page._compactStageHeight
+                ? Math.max(0, Math.min(1, (page._fullStageHeight - height) / (page._fullStageHeight - page._compactStageHeight))) : 0
+
+
+            DesktopStage {
+                id: desktopStage
+
+                anchors.fill: parent
+                radius: 0
+                elevated: false
+                active: page.windowActive
+                magnification: dock.vertical ? 2.4 : 1.5
+
+                Accessible.role: Accessible.Graphic
+                Accessible.name: i18n("Attention and badges preview")
+
+                // Shares the screen's origin, as MiniDock's backdrop requires;
+                // keeps a bottom dock clear of the hint.
+                Item {
+                    id: ground
+                    width: parent.width
+                    height: parent.height - (dock.edge === 1 ? page.hintInset * (1 - scene.closeUp) : 0)
+
+                    MiniDock {
+                        id: dock
+
+                        // The whole dock fits along its edge with a margin.
+                        // Across, it leaves room for a bounce and "Auto". On
+                        // the small stage above the controls, the edited icon
+                        // fills the height instead; its neighbours may leave.
+                        readonly property real lengthRoom: Math.max(0, (vertical ? scene.height : scene.width)
+                            - 2 * Kirigami.Units.gridUnit)
+                        readonly property real depthRoom: Math.max(0, vertical ? scene.width : scene.height - page.hintInset)
+                        readonly property real wholeUnit: Math.min(lengthRoom / restLengthReal, depthRoom * 0.58 / depthReal)
+                        readonly property real closeUnit: vertical ? Math.min(scene.height * 0.56 / iconSize, scene.width * 0.6 / depthReal)
+                            : scene.height * 0.84 / depthReal
+                        readonly property real depthReal: iconSize + 2 * Kirigami.Units.largeSpacing
+                            + (floating ? floatingMargin : 0)
+
+                        unit: wholeUnit + Math.max(0, closeUnit - wholeUnit) * scene.closeUp
+                        maxZoomFactor: 1.0
+                        backdrop: desktopStage.backdrop
+                        active: desktopStage.active
+                        apps: page.sampleApps
+                        // Drawn by `attentionIcon` and `decorations`, so a
+                        // bounce or blink leaves nothing behind.
+                        hiddenIconIndex: dock.focusIndex
+                    }
+                }
+
+                // Position of `item` on the miniature screen. Sums the parent
+                // chain, since mapToItem() is not observable in bindings.
+                function screenPos(item) {
+                    let px = 0
+                    let py = 0
+                    let node = item
+                    while (node && node !== desktopStage.desktop) {
+                        px += node.x
+                        py += node.y
+                        node = node.parent
+                    }
+                    return Qt.point(px, py)
+                }
+
+                AttentionIconSample {
+                    id: attentionIcon
+
+                    iconSource: page.sampleIcon
+                    iconFallback: page.sampleIconFallback
+                    readonly property Item box: dock.focusIcon
+                    readonly property point boxPos: box ? desktopStage.screenPos(box) : Qt.point(0, 0)
+                    readonly property real boxSize: box ? box.width : 0
+
+                    // MiniDock draws the icon smaller than its box: icon scale
+                    // and, without normalization, the icon's own padding.
+                    width: boxSize * dock.iconScale
+                        * (dock.iconNormalization ? 1.0 : (page.sampleApp?.padding ?? 1.0))
+                    x: boxPos.x + (boxSize - width) / 2
+                    y: boxPos.y + (boxSize - width) / 2
+                    visible: width > 0
+                    edge: dock.edge
+                    animationType: page.attentionType
+                    playing: page.motion && page.calling && handles.dragged < 0
+                }
+
+                // The calling app has something to say about everything. "Dot
+                // color" turns its open windows red.
+                MiniDockDecorations {
+                    id: decorations
+
+                    miniDock: dock
+                    visible: attentionIcon.boxSize > 0
+                    iconX: attentionIcon.boxPos.x
+                    iconY: attentionIcon.boxPos.y
+                    liftX: attentionIcon.bounceX / scale
+                    liftY: attentionIcon.bounceY / scale
+                    windowState: "active"
+                    windowCount: 3
+                    attention: page.attentionType === 5 && page.calling
+                    blinkOpacity: attentionIcon.dotBlinkOpacity
+                    badgeCount: 8
+                    urgent: true
+                    statusIcon: "mail-unread"
+                    statusUrgent: true
+                    progressVisible: true
+                    progress: 60
+                    audio: 1
+                }
+
+                DecorationHandles {
+                    id: handles
+
+                    anchors.fill: parent
+                    visible: decorations.visible
+                    icon: decorations
+                    parts: page.parts
+                    selected: page.selected
+                    onPicked: kind => page.selected = kind
+                }
+            }
+
+            // What is hidden waits here; a click brings it back.
+            Flow {
+                id: shelf
+
+                // In the free corner opposite to the play button, or below it
+                // beside a dock on the left or right.
+                x: dock.edge === 2 ? scene.width - width - Kirigami.Units.largeSpacing : Kirigami.Units.largeSpacing
+                y: dock.edge === 1 ? Kirigami.Units.largeSpacing : scene.height - height - Kirigami.Units.largeSpacing
+                width: Math.min(shelfWidth, scene.width * (dock.vertical ? 0.4 : 0.7))
+                readonly property real shelfWidth: {
+                    let sum = 0
+                    for (const child of children) sum += child.visible ? child.width + spacing : 0
+                    return sum
+                }
                 spacing: Kirigami.Units.smallSpacing
+                Accessible.role: Accessible.Grouping
+                Accessible.name: i18nc("@label group of hidden badges", "Hidden")
 
-                QQC2.Label {
-                    Layout.fillWidth: true
-                    text: i18n("Attention animation")
-                    wrapMode: Text.Wrap
-                    Accessible.ignored: true
-                }
+                Repeater {
+                    model: page.parts
 
-                QQC2.Label {
-                    Layout.fillWidth: true
-                    text: i18n("Animation when an app demands attention")
-                    font: Kirigami.Theme.smallFont
-                    color: page.secondaryTextColor
-                    wrapMode: Text.Wrap
-                    Accessible.ignored: true
-                }
+                    QQC2.AbstractButton {
+                        id: chip
 
-                GridLayout {
-                    Layout.fillWidth: true
-                    Layout.topMargin: Kirigami.Units.largeSpacing
-                    columns: Math.max(1, Math.floor(width / page.pickerColumnWidth))
-                    columnSpacing: Kirigami.Units.largeSpacing
-                    rowSpacing: Kirigami.Units.largeSpacing
+                        required property var modelData
+                        /// For SettingsPage.highlightSetting().
+                        readonly property string settingName: modelData.name
 
-                    Repeater {
-                        model: page.attentionOptions
+                        objectName: "hiddenDecoration"
+                        visible: !Decorations.at(modelData.kind).shown && handles.dragged !== modelData.kind
+                        hoverEnabled: true
+                        focusPolicy: Qt.StrongFocus
+                        activeFocusOnTab: true
+                        horizontalPadding: Kirigami.Units.largeSpacing
+                        verticalPadding: Kirigami.Units.smallSpacing
+                        text: modelData.name
+                        Accessible.name: i18nc("@action:button %1 is a kind of badge", "Show %1", text)
+                        QQC2.ToolTip.text: i18n("Hidden. Click to bring it back.")
+                        QQC2.ToolTip.visible: hovered
+                        QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+                        onClicked: {
+                            Decorations.at(modelData.kind).shown = true
+                            page.selected = modelData.kind
+                        }
+                        Keys.onReturnPressed: clicked()
+                        Keys.onEnterPressed: clicked()
+                        background: Rectangle {
+                            radius: height / 2
+                            color: Qt.alpha(Kirigami.Theme.backgroundColor, chip.hovered || chip.down ? 0.95 : 0.75)
+                            border.width: chip.visualFocus ? 2 : 1
+                            border.color: chip.visualFocus ? Kirigami.Theme.focusColor : Qt.alpha(Kirigami.Theme.textColor, 0.15)
+                        }
+                        contentItem: RowLayout {
+                            spacing: Kirigami.Units.smallSpacing
 
-                        ChoiceCard {
-                            id: attentionCard
-
-                            required property int index
-                            required property string modelData
-
-                            Layout.fillWidth: true
-                            implicitWidth: page.pickerColumnWidth - Kirigami.Units.smallSpacing
-                            text: modelData
-                            previewHeight: Kirigami.Units.gridUnit * 4.5
-
-                            Binding {
-                                target: attentionCard
-                                property: "checked"
-                                value: DockSettings.attentionAnimation === attentionCard.index
+                            Kirigami.Icon {
+                                Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                                Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                                source: chip.modelData.icon
+                                color: Kirigami.Theme.textColor
                             }
-                            onChosen: DockSettings.attentionAnimation = attentionCard.index
-
-                            // Miniature desktop: the real wallpaper with a
-                            // dock strip whose icon loops this animation —
-                            // while the card is hovered or selected, never
-                            // when the window is hidden.
-                            AttentionTile {
-                                anchors.fill: parent
-                                animationType: attentionCard.index
-                                playing: attentionCard.checked || attentionCard.hovered || attentionCard.activeFocus
+                            QQC2.Label {
+                                text: chip.text
+                                color: Kirigami.Theme.textColor
+                                Accessible.ignored: true
+                            }
+                            Kirigami.Icon {
+                                Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                                Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                                source: "list-add-symbolic"
+                                color: Kirigami.Theme.textColor
                             }
                         }
                     }
                 }
             }
+
+            // Plays the call for as long as the dock would.
+            QQC2.AbstractButton {
+                id: playButton
+
+                // In a corner the dock does not touch.
+                x: dock.edge === 3 ? Kirigami.Units.largeSpacing : scene.width - width - Kirigami.Units.largeSpacing
+                y: dock.edge === 0 ? scene.height - height - Kirigami.Units.largeSpacing : Kirigami.Units.largeSpacing
+                visible: page.attentionType > 0 && Kirigami.Units.longDuration > 0
+                hoverEnabled: true
+                focusPolicy: Qt.StrongFocus
+                activeFocusOnTab: true
+                horizontalPadding: Kirigami.Units.largeSpacing
+                verticalPadding: Kirigami.Units.smallSpacing
+                text: page.calling ? i18nc("@action:button stop the attention preview", "Stop")
+                                    : i18nc("@action:button play the attention preview", "Play")
+                Accessible.name: text
+                onClicked: page.calling ? durationTimeline.stop() : page.call()
+                Keys.onReturnPressed: clicked()
+                Keys.onEnterPressed: clicked()
+
+                background: Rectangle {
+                    radius: height / 2
+                    color: Qt.alpha(Kirigami.Theme.backgroundColor, playButton.hovered || playButton.down ? 0.95 : 0.75)
+                    border.width: playButton.visualFocus ? 2 : 1
+                    border.color: playButton.visualFocus ? Kirigami.Theme.focusColor : Qt.alpha(Kirigami.Theme.textColor, 0.15)
+                }
+                contentItem: RowLayout {
+                    spacing: Kirigami.Units.smallSpacing
+
+                    Kirigami.Icon {
+                        Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                        Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                        source: page.calling ? "media-playback-stop-symbolic" : "media-playback-start-symbolic"
+                        color: Kirigami.Theme.textColor
+                    }
+                    QQC2.Label {
+                        text: playButton.text
+                        color: Kirigami.Theme.textColor
+                        Accessible.ignored: true
+                    }
+                }
+            }
+        }
+    }
+
+    SettingsGroup {
+        title: i18n("Looks")
+
+        ChoiceRow {
+            Layout.fillWidth: true
+            name: i18n("Looks")
+
+            LookCard { look: standardLook; text: i18nc("@option:radio look of the badges", "Krema"); description: i18n("Dots and round badges") }
+            LookCard { look: countingLook; text: i18nc("@option:radio look of the badges", "Numbers"); description: i18n("Counts and percentages") }
+            LookCard { look: calmLook; text: i18nc("@option:radio look of the badges", "Calm"); description: i18n("Small marks, no counts") }
+            LookCard { look: largeLook; text: i18nc("@option:radio look of the badges", "Large"); description: i18n("Easy to read from afar") }
+        }
+    }
+
+    DecorationControls {
+        part: page.parts.find(part => part.kind === page.selected)
+        iconSource: page.sampleIcon
+        iconFallback: page.sampleIconFallback
+    }
+
+    SettingsGroup {
+        title: i18n("Attention")
+
+        ChoiceRow {
+            Layout.fillWidth: true
+            name: i18n("Attention animation")
+            // All seven fit on one line of the default window.
+            minimumCardWidth: Kirigami.Units.gridUnit * 5
+
+            // animationType follows the AttentionAnimation kcfg enum (0..6).
+            AttentionCard { animationType: 0; text: i18n("None") }
+            AttentionCard { animationType: 1; text: i18n("Bounce") }
+            AttentionCard { animationType: 2; text: i18n("Wiggle") }
+            AttentionCard { animationType: 3; text: i18n("Pulse") }
+            AttentionCard { animationType: 4; text: i18n("Glow") }
+            AttentionCard {
+                animationType: 5
+                text: i18n("Dot color")
+                available: Decorations.windows.shown
+                unavailableReason: i18n("Open windows are hidden")
+            }
+            AttentionCard { animationType: 6; text: i18n("Blink") }
         }
 
-        FormCard.FormDelegateSeparator {
-            visible: DockSettings.attentionAnimation > 0
+        Kirigami.InlineMessage {
+            objectName: "attentionUnseen"
+            Layout.fillWidth: true
+            visible: page.attentionUnseen
+            type: Kirigami.MessageType.Warning
+            text: i18n("An app that calls does not stand out: Dot color blinks the open windows, and they are hidden.")
+            actions: Kirigami.Action {
+                text: i18nc("@action:button", "Show Open Windows")
+                icon.name: "view-visible-symbolic"
+                onTriggered: Decorations.windows.shown = true
+            }
         }
 
-        FormCard.FormSpinBoxDelegate {
-            visible: DockSettings.attentionAnimation > 0
-            label: i18n("Attention duration (seconds, 0 = infinite)")
+        Timeline {
+            id: durationTimeline
+            Layout.fillWidth: true
+            playable: Kirigami.Units.longDuration > 0
+            visible: page.attentionType > 0
+            settingName: i18n("Attention duration")
+            exactKey: "attentionAnimationDuration"
+            startLabel: i18n("App calls")
+            startIcon: "notifications-symbolic"
+            endLabel: i18n("Dock calms down")
+            value: DockSettings.attentionAnimationDuration
             from: 0
             to: 60
-            value: DockSettings.attentionAnimationDuration
-            onValueChanged: DockSettings.attentionAnimationDuration = value
-            textFromValue: function(value, locale) {
-                return value === 0 ? i18n("Infinite") : Number(value).toLocaleString(locale, "f", 0)
-            }
-            valueFromText: function(text, locale) {
-                if (text === i18n("Infinite")) {
-                    return 0
-                }
-                const parsed = Number.fromLocaleString(locale, text)
-                return isNaN(parsed) ? 0 : Math.round(parsed)
-            }
-        }
-    }
-
-    // --- Badges ---
-    FormCard.FormHeader {
-        title: i18n("Badges")
-    }
-
-    FormCard.FormCard {
-        FormCard.AbstractFormDelegate {
-            background: null
-            focusPolicy: Qt.NoFocus
-            activeFocusOnTab: false
-            Accessible.role: Accessible.Grouping
-            Accessible.name: i18n("Badge display")
-            Accessible.description: i18n("How notification badges appear on dock icons")
-
-            contentItem: ColumnLayout {
-                spacing: Kirigami.Units.smallSpacing
-
-                QQC2.Label {
-                    Layout.fillWidth: true
-                    text: i18n("Badge display")
-                    wrapMode: Text.Wrap
-                    Accessible.ignored: true
-                }
-
-                QQC2.Label {
-                    Layout.fillWidth: true
-                    text: i18n("How notification badges appear on dock icons")
-                    font: Kirigami.Theme.smallFont
-                    color: page.secondaryTextColor
-                    wrapMode: Text.Wrap
-                    Accessible.ignored: true
-                }
-                QQC2.Label {
-                    Layout.fillWidth: true
-                    text: i18n("Chat mentions use the theme's negative color; unread messages use the link color. A custom color is used for other badges, with readable text chosen automatically.")
-                    font: Kirigami.Theme.smallFont
-                    color: page.secondaryTextColor
-                    wrapMode: Text.Wrap
-                    Accessible.ignored: true
-                }
-
-                GridLayout {
-                    Layout.fillWidth: true
-                    Layout.topMargin: Kirigami.Units.largeSpacing
-                    columns: Math.max(1, Math.min(3, Math.floor(width / page.pickerColumnWidth)))
-                    columnSpacing: Kirigami.Units.largeSpacing
-                    rowSpacing: Kirigami.Units.largeSpacing
-
-                    Repeater {
-                        model: page.badgeOptions
-
-                        ChoiceCard {
-                            id: badgeCard
-
-                            required property int index
-                            required property string modelData
-
-                            Layout.fillWidth: true
-                            implicitWidth: page.pickerColumnWidth - Kirigami.Units.smallSpacing
-                            text: modelData
-                            previewHeight: Kirigami.Units.gridUnit * 4.5
-
-                            Binding {
-                                target: badgeCard
-                                property: "checked"
-                                value: DockSettings.badgeDisplayMode === badgeCard.index
-                            }
-                            onChosen: DockSettings.badgeDisplayMode = badgeCard.index
-
-                            // Miniature desktop with a dock strip; the icon
-                            // wears this badge style, sized and offset like
-                            // DockItem's badge (38% pill, 18% dot, 20% bleed
-                            // past the selected top corner of the icon).
-                            DesktopStage {
-                                id: badgeTile
-                                anchors.fill: parent
-                                elevated: false
-                                radius: 0
-                                edge: 1
-                                active: page.windowActive
-                                unit: Math.max(width / screenSize.width, height / screenSize.height)
-                                Accessible.ignored: true
-
-                                Item {
-                                    id: badgeHeaderColors
-                                    visible: false
-                                    Kirigami.Theme.colorSet: Kirigami.Theme.Header
-                                    Kirigami.Theme.inherit: false
-                                }
-                                Item {
-                                    id: badgeAccentColors
-                                    visible: false
-                                    Kirigami.Theme.colorSet: Kirigami.Theme.Selection
-                                    Kirigami.Theme.inherit: false
-                                }
-
-                                Rectangle {
-                                    id: badgeStrip
-                                    readonly property real pad: Kirigami.Units.smallSpacing * 1.5
-                                    anchors.horizontalCenter: parent.horizontalCenter
-                                    anchors.bottom: parent.bottom
-                                    width: badgeIcon.width + 2 * pad
-                                    height: width
-                                    radius: Math.min(height / 2, Kirigami.Units.cornerRadius * 2)
-                                    color: Qt.alpha(DockSettings.useAccentColor
-                                                    ? badgeAccentColors.Kirigami.Theme.backgroundColor
-                                                    : badgeHeaderColors.Kirigami.Theme.backgroundColor,
-                                                    DockSettings.backgroundStyle === 1 ? 0.0 : DockSettings.backgroundOpacity)
-                                }
-
-                                Kirigami.Icon {
-                                    id: badgeIcon
-                                    anchors.horizontalCenter: badgeStrip.horizontalCenter
-                                    anchors.top: badgeStrip.top
-                                    anchors.topMargin: badgeStrip.pad
-                                    width: Math.min(Kirigami.Units.iconSizes.medium, Math.max(16, badgeTile.height * 0.4))
-                                    height: width
-                                    source: page.sampleIcon
-                                    fallback: page.sampleIconFallback
-                                }
-
-                                // Running indicator dot (a running app).
-                                Rectangle {
-                                    anchors.horizontalCenter: badgeStrip.horizontalCenter
-                                    anchors.bottom: badgeStrip.bottom
-                                    anchors.bottomMargin: (badgeStrip.pad - height) / 2
-                                    width: Math.max(2, Math.round(badgeIcon.width / 10))
-                                    height: width
-                                    radius: width / 2
-                                    color: Kirigami.Theme.textColor
-                                    opacity: 0.8
-                                }
-
-                                Rectangle {
-                                    objectName: "choiceCardBadge"
-                                    visible: badgeCard.index !== 2
-                                    readonly property bool onLeft: DockSettings.badgePosition === 1
-                                        || (DockSettings.badgePosition === 2 && badgeTile.edge === 2)
-                                    x: onLeft
-                                        ? badgeIcon.x - width * 0.2
-                                        : badgeIcon.x + badgeIcon.width - width * 0.8
-                                    y: badgeIcon.y - height * 0.2
-                                    width: badgeCard.index === 1
-                                        ? Math.round(badgeIcon.width * 0.18)
-                                        : Math.round(badgeIcon.width * 0.38)
-                                    height: width
-                                    radius: width / 2
-                                    color: page._sampleBadgeBgColor
-
-                                    layer.enabled: badgeCard.index === 0
-                                    layer.effect: MultiEffect {
-                                        shadowEnabled: true
-                                        shadowColor: Qt.alpha("black", 0.4)
-                                        shadowBlur: 0.3
-                                        shadowVerticalOffset: 1
-                                    }
-
-                                    QQC2.Label {
-                                        objectName: "choiceCardBadgeLabel"
-                                        visible: badgeCard.index === 0
-                                        anchors.centerIn: parent
-                                        width: parent.width - 2
-                                        height: parent.height - 2
-                                        text: i18nc("@label sample badge count", "8")
-                                        color: page._sampleBadgeTextColor
-                                        font.pixelSize: Math.max(1, parent.height * 0.55)
-                                        font.bold: true
-                                        fontSizeMode: Text.Fit
-                                        minimumPixelSize: 4
-                                        horizontalAlignment: Text.AlignHCenter
-                                        verticalAlignment: Text.AlignVCenter
-                                        Accessible.ignored: true
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        FormCard.FormDelegateSeparator {
-            visible: DockSettings.badgeDisplayMode !== 2
-        }
-
-        FormCard.FormComboBoxDelegate {
-            id: badgePositionDelegate
-            visible: DockSettings.badgeDisplayMode !== 2
-            text: i18n("Badge position")
-            description: i18n("Corner of the icon where notification badges appear")
-            Accessible.name: text
-            displayMode: FormCard.FormComboBoxDelegate.Dialog
-            model: page.badgePositionOptions
-            currentIndex: DockSettings.badgePosition
-            onActivated: function(index) {
-                DockSettings.badgePosition = index
-            }
-        }
-
-        FormCard.FormDelegateSeparator {
-            visible: DockSettings.badgeDisplayMode !== 2
-        }
-
-        FormCard.FormSwitchDelegate {
-            id: badgeUseAccentColorDelegate
-            visible: DockSettings.badgeDisplayMode !== 2
-            text: i18n("Use accent color")
-            description: i18n("Use the system accent color for notification badges")
-            checked: DockSettings.badgeUseAccentColor
-            onToggled: DockSettings.badgeUseAccentColor = checked
-        }
-
-        FormCard.FormDelegateSeparator {
-            visible: DockSettings.badgeDisplayMode !== 2 && !DockSettings.badgeUseAccentColor
-        }
-
-        FormCard.AbstractFormDelegate {
-            id: badgeColorDelegate
-            visible: DockSettings.badgeDisplayMode !== 2 && !DockSettings.badgeUseAccentColor
-            background: null
-            focusPolicy: Qt.NoFocus
-            Accessible.ignored: true
-            onClicked: badgeColorSwatch.clicked()
-
-            contentItem: RowLayout {
-                spacing: Kirigami.Units.smallSpacing
-
-                QQC2.Label {
-                    Layout.fillWidth: true
-                    text: i18n("Badge color")
-                    elide: Text.ElideRight
-                    color: badgeColorDelegate.enabled ? Kirigami.Theme.textColor : Kirigami.Theme.disabledTextColor
-                    Accessible.ignored: true
-                }
-
-                ColorSwatchButton {
-                    id: badgeColorSwatch
-                    accessibleName: i18n("Badge color")
-                    dialogTitle: i18n("Choose badge color")
-                    showAlphaChannel: false
-                    color: DockSettings.badgeCustomColor
-                    onPicked: (color) => DockSettings.badgeCustomColor = color.toString()
-                }
-            }
+            stepSize: 1
+            infiniteAtZero: true
+            millisecondsPerUnit: 1000
+            suffix: i18nc("@label unit, seconds", "s")
+            words: value => lastingWords(value)
+            onMoved: value => DockSettings.attentionAnimationDuration = value
         }
     }
 }

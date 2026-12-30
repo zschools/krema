@@ -7,6 +7,7 @@ import QtQuick.Effects
 import org.kde.kirigami as Kirigami
 import com.bhyoo.krema 1.0
 import ".."
+import "dockapps.js" as DockApps
 
 // Lifelike miniature of the dock: real theme icons on the panel background,
 // drawn at `unit` preview pixels per real pixel. Every look property defaults
@@ -41,6 +42,7 @@ Item {
     property real maxZoomFactor: DockSettings.maxZoomFactor
     /// 0 Parabolic, 1 In place.
     property int zoomStyle: DockSettings.zoomStyle
+    property real zoomSpreadFactor: DockSettings.zoomSpreadFactor
     property real iconScale: DockSettings.iconScale
     property bool iconNormalization: DockSettings.iconNormalization
     property real cornerRadius: DockSettings.cornerRadius
@@ -61,75 +63,58 @@ Item {
     property bool useAccentColor: DockSettings.useAccentColor
     property bool useSystemColor: DockSettings.useSystemColor
     property color tintColor: DockSettings.tintColor
+    property bool borderEnabled: DockSettings.borderEnabled
+    property real borderWidth: DockSettings.borderWidth
+    /// 0 System header, 1 Accent, 2 Custom.
+    property int borderColorSource: DockSettings.borderColorSource
+    property color borderColor: SettingsWindow.customBorderColor
     property real opacityActive: DockSettings.iconOpacityActive
     property real opacityInactive: DockSettings.iconOpacityInactive
     property real opacityMinimized: DockSettings.iconOpacityMinimized
-    /// 0 Number, 1 Dot, 2 Off.
-    property int badgeDisplayMode: DockSettings.badgeDisplayMode
-    /// 0 Top-Right, 1 Top-Left, 2 Auto (edge-aware).
-    property int badgePosition: DockSettings.badgePosition
-    property bool badgeUseAccentColor: DockSettings.badgeUseAccentColor
-    property string badgeCustomColor: DockSettings.badgeCustomColor
+    /// The DecorationSet drawn around the icons.
+    property var look: Decorations
+    /// Open windows of every running app; 0 takes them from `apps`.
+    property int windowsPerApp: 0
+    /// Off hides the notification badges.
+    property bool badges: true
 
-    readonly property bool _badgeOnLeft: badgePosition === 1
-        || (badgePosition === 2 && edge === 2)
-    readonly property color _badgeBgColor: {
-        if (badgeUseAccentColor) {
-            return Kirigami.Theme.highlightColor
-        }
-        let str = badgeCustomColor ? badgeCustomColor.trim() : ""
-        if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(str)) {
-            return Qt.color(str)
-        }
-        return Kirigami.Theme.highlightColor
-    }
-    readonly property color _badgeTextColor: {
-        if (badgeUseAccentColor) {
-            return Kirigami.Theme.highlightedTextColor
-        }
-        return Kirigami.ColorUtils.brightnessForColor(_badgeBgColor) === Kirigami.ColorUtils.Light
-            ? "#000000"
-            : "#ffffff"
-    }
     function _chatStateFor(data) {
         return data.chatUnreadState ?? data.chatState ?? 0
     }
-    function _mentionCountFor(data) {
-        return data.chatMentionCount ?? data.mentionCount ?? 0
-    }
+
     function _badgeCountFor(data) {
         const appCount = data.badge ?? 0
-        const mentionCount = _mentionCountFor(data)
+        const mentionCount = data.chatMentionCount ?? data.mentionCount ?? 0
         return appCount > 0 ? appCount : mentionCount > 0 ? mentionCount : 0
     }
-    function _badgeColorFor(data) {
-        const state = _chatStateFor(data)
-        if (state === 2)
-            return Kirigami.Theme.negativeTextColor
-        if (state === 1)
-            return Kirigami.Theme.linkColor
-        return _badgeBgColor
-    }
-    function _badgeTextColorFor(data) {
-        if (_chatStateFor(data) === 0 && badgeUseAccentColor)
-            return Kirigami.Theme.highlightedTextColor
-        const color = _badgeColorFor(data)
-        return Kirigami.ColorUtils.brightnessForColor(color) === Kirigami.ColorUtils.Light
-            ? "#000000"
-            : "#ffffff"
-    }
+
     /// Dock entries: icon name, fallback icon, window state ("active",
     /// "inactive", "minimized" or "launcher"), badge count and the simulated
     /// internal padding (icon fill ratio) that icon size normalization removes.
-    property var apps: [
-        { icon: "org.kde.dolphin", fallback: "system-file-manager", state: "inactive", badge: 0, padding: 1.0 },
+    /// `windows` is the number of open windows (default 1).
+    /// Defaults to the user's pinned apps and the Trash (`isTrash`), which is
+    /// no app: it has no windows, attention or previews.
+    property var apps: {
+        const own = SettingsWindow.previewApps
+        const shown = own && own.length > 0 ? own : fallbackApps
+        return DockSettings.showTrash && SettingsWindow.trashAvailable ? DockApps.withTrash(shown, DockSettings.trashSlot) : shown
+    }
+    readonly property var fallbackApps: [
+        { icon: "org.kde.dolphin", fallback: "system-file-manager", state: "inactive", windows: 3, badge: 0, padding: 1.0 },
         { icon: "org.kde.konsole", fallback: "utilities-terminal", state: "active", badge: 0, padding: 1.0 },
         { icon: "org.kde.kate", fallback: "accessories-text-editor", state: "minimized", badge: 0, padding: 0.82 },
-        { icon: "firefox", fallback: "org.kde.falkon", state: "inactive", badge: 0, padding: 1.0 },
+        { icon: "firefox", fallback: "org.kde.falkon", state: "inactive", windows: 2, badge: 0, padding: 1.0 },
         { icon: "systemsettings", fallback: "preferences-system", state: "launcher", badge: 0, padding: 0.88 },
         { icon: "org.kde.discover", fallback: "system-software-install", state: "launcher", badge: 3, padding: 1.0 }
     ]
 
+    /// App menu button beside the apps: -1 none, 0 at the start, 1 at the end.
+    /// Icon indices below count it as an icon.
+    property int appMenuPosition: -1
+    readonly property var _icons: {
+        const button = { icon: "applications-all", fallback: "start-here-kde", state: "launcher", badge: 0, padding: 1.0 }
+        return appMenuPosition < 0 ? apps : (appMenuPosition === 0 ? [button].concat(apps) : apps.concat([button]))
+    }
     /// Item drawn behind the dock (the stage wallpaper), blurred under the
     /// Panel Inherit and Acrylic styles. Must share the dock's parent
     /// coordinates with its origin at the parent's origin.
@@ -138,11 +123,34 @@ Item {
     property bool active: true
     /// Icon zoomed as if hovered while the pointer is elsewhere (-1: none).
     property int hoveredIndex: -1
+    /// Zoom the icons under the pointer while it is over the miniature.
+    property bool followsPointer: true
+    /// The panel normally poses with an icon magnified. The pointer then
+    /// counts as over it up to the ends of the zoomed panel, whatever is
+    /// zoomed at the moment.
+    property bool posesZoomed: false
+    /// Centre of the zoom in icons, for a picture that plays its own motion
+    /// (NaN: none).
+    property real playedSlot: NaN
     /// Zoom in and out on `focusIndex` in a loop (picker previews).
     property bool pulse: false
+    /// Draw the focus icon as a running app at full opacity while the page
+    /// magnifies it (`hoveredIndex` or `pulse`), so that the panel's edge
+    /// does not show through the enlarged icon.
+    property bool opaqueFocus: true
     /// Icon not drawn, for a page that draws its own animated copy in its
-    /// place (-1: none). Its cell, indicator and badge stay.
+    /// place (-1: none), together with what surrounds it.
     property int hiddenIconIndex: -1
+    /// App that calls for attention (-1: none): its badge counts one more and,
+    /// while `callPlaying`, its icon plays the attention animation.
+    property int callingIndex: -1
+    property bool callPlaying: false
+    /// App that plays audio (-1: none). It carries the speaker badge.
+    property int playingIndex: -1
+    /// First app after the divider between pinned and running apps (-1:
+    /// none), and how far the divider's gap is open, 0..1.
+    property int zoneBoundary: -1
+    property real zoneOpening: 0
 
     /// Zoom transition timing: effective milliseconds and Easing.Type values.
     property int zoomInDuration: zoomProfile.effectiveZoomInDuration
@@ -151,7 +159,7 @@ Item {
     property int zoomOutEasing: zoomProfile.zoomOutEasingType
 
     readonly property bool vertical: edge === 2 || edge === 3
-    readonly property int count: apps.length
+    readonly property int count: _icons.length
     readonly property int middleIndex: Math.floor(count / 2)
     /// Icon the measurement markers refer to.
     readonly property int focusIndex: hoveredIndex >= 0 ? Math.min(hoveredIndex, count - 1) : middleIndex
@@ -160,7 +168,7 @@ Item {
 
     /// Length of the resting dock along its edge in real pixels.
     readonly property real restLengthReal: Math.max(
-        count * iconSize + Math.max(0, count - 1) * iconSpacing
+        count * iconSize + Math.max(0, count - 1) * iconSpacing + _zoneGapReal
             + (vertical ? panelPaddingTop + panelPaddingBottom : panelPaddingLeft + panelPaddingRight),
         Kirigami.Units.gridUnit * 6)
 
@@ -171,6 +179,14 @@ Item {
             return null
         }
         const slot = repeater.itemAt(focusIndex)
+        return slot ? slot.iconBox : null
+    }
+    /// Bounds of the icon at `index` at its current zoom, or null.
+    function iconItemAt(index) {
+        if (index < 0 || index >= repeater.count) {
+            return null
+        }
+        const slot = repeater.itemAt(index)
         return slot ? slot.iconBox : null
     }
     /// The gap after the focus icon (before it for the last icon).
@@ -190,14 +206,20 @@ Item {
     readonly property real padBottomPx: panelPaddingBottom * unit
     readonly property real padLeftPx: panelPaddingLeft * unit
     /// Padding on the screen-edge side (the running-indicator side).
+    /// Also exposed as padPx, the name upstream samples use for it.
+    readonly property real padPx: edgePadPx
     readonly property real edgePadPx: vertical
         ? (edge === 2 ? padLeftPx : padRightPx)
         : (edge === 0 ? padTopPx : padBottomPx)
     readonly property real floatPx: floating ? floatingMargin * unit : 0
     readonly property real pitch: iconPx + gapPx
+    readonly property bool _zoned: zoneBoundary > 0 && zoneBoundary < count && zoneOpening > 0
+    // Extra gap before the divided apps, as main.qml's taskZoneGap.
+    readonly property real _zoneGapReal: _zoned ? (iconSpacing + 1) * zoneOpening : 0
+    readonly property real zoneGapPx: _zoneGapReal * unit
     readonly property real thickness: iconPx + (vertical ? padLeftPx + padRightPx : padTopPx + padBottomPx)
     readonly property real length: restLengthReal * unit
-    readonly property real restContentLength: count * iconPx + Math.max(0, count - 1) * gapPx
+    readonly property real restContentLength: count * iconPx + Math.max(0, count - 1) * gapPx + zoneGapPx
     // Distance from the panel's leading edge to the first icon: the
     // leading padding plus half of any slack from the minimum length.
     readonly property real restStart: (vertical ? padTopPx : padLeftPx)
@@ -222,19 +244,81 @@ Item {
     // --- Hover zoom (same layout as the dock's computeDockZoom) ---
 
     property bool _pulseOn: false
-    readonly property bool zoomed: hoverArea.containsMouse || hoveredIndex >= 0 || _pulseOn
-    readonly property real _staticCursor: focusIndex * pitch + iconPx / 2
-    // Cursor in rest-row coordinates (0 = start of the first icon). Kept when
-    // the pointer leaves so the zoom collapses where it left, as in the dock.
-    property real _mouseCursor: _staticCursor
-    // Not readonly: the Behavior intercepts its writes.
-    property real cursor: hoverArea.containsMouse ? _mouseCursor : _staticCursor
-    Behavior on cursor {
-        enabled: !hoverArea.containsMouse
+    readonly property bool _following: followsPointer && hoverArea.containsMouse
+    // The forced icon, -1 for none. One property, so that a release is never
+    // seen as a move to the icon `focusIndex` falls back to.
+    readonly property int _posedIndex: hoveredIndex >= 0 || _pulseOn ? focusIndex : -1
+    readonly property bool _posed: _posedIndex >= 0
+    readonly property bool zoomed: _following || _posed
+    // Zoom centres are in icons (n = centre of icon n), so that a size or
+    // spacing under the user's hand moves the zoomed icon at once.
+    //
+    // Where the pointer has the zoom. As in the dock, it glides after a
+    // pointer that stays on the panel and starts at one that enters. A zoomed
+    // pose never collapses, so there the zoom keeps gliding.
+    PointerGlide {
+        id: pointerGlide
+        delay: zoomProfile.effectiveGlideDuration
+    }
+    property bool _tracking: false
+    onFollowsPointerChanged: hoverArea.track()
+    // The forced icon, and the share of the pointer (1) against it (0) in the
+    // zoom's centre. Bound only until completion: once nothing holds the zoom
+    // both keep their value, so it collapses where it last was.
+    property real _poseSlot: focusIndex
+    property real _pointerShare: _posed ? 0 : 1
+    Behavior on _poseSlot {
+        enabled: dock.zoomAmount > 0 && dock._pointerShare < 1
         NumberAnimation {
             duration: Kirigami.Units.longDuration
             easing.type: Easing.OutCubic
         }
+    }
+    Behavior on _pointerShare {
+        enabled: dock.zoomAmount > 0
+        NumberAnimation {
+            duration: Kirigami.Units.longDuration
+            easing.type: Easing.OutCubic
+        }
+    }
+    function _holdZoom() {
+        if (_posedIndex >= 0) {
+            _poseSlot = _posedIndex
+        }
+        if (_following) {
+            _pointerShare = 1
+        } else if (_posedIndex >= 0) {
+            _pointerShare = 0
+        }
+    }
+    on_FollowingChanged: {
+        if (!_following) {
+            _tracking = false // the next entry places the zoom at the pointer
+        }
+        _holdZoom()
+    }
+    on_PosedIndexChanged: _holdZoom()
+    Component.onCompleted: {
+        _poseSlot = focusIndex
+        _pointerShare = _posed && !_following ? 0 : 1
+    }
+    /// Centre of the zoom, in icons.
+    readonly property real cursorSlot: !isNaN(playedSlot) ? playedSlot
+        : _poseSlot + (pointerGlide.position - _poseSlot) * _pointerShare
+    readonly property real cursor: _positionOf(cursorSlot)
+    function _positionOf(slot) {
+        return slot * pitch + iconPx / 2 + (_zoned ? zoneGapPx * Math.max(0, Math.min(1, slot - zoneBoundary + 1)) : 0)
+    }
+    // Inverse of _positionOf(); the divider's gap lies between two slots.
+    function _slotAt(position) {
+        const step = Math.max(1e-6, pitch)
+        const fromFirst = position - iconPx / 2
+        const intoGap = fromFirst - (zoneBoundary - 1) * step
+        if (!_zoned || intoGap <= 0) {
+            return fromFirst / step
+        }
+        return intoGap >= step + zoneGapPx ? (fromFirst - zoneGapPx) / step
+            : zoneBoundary - 1 + intoGap / (step + zoneGapPx)
     }
 
     // 0 = rest, 1 = full zoom.
@@ -253,19 +337,22 @@ Item {
     // (0 = leading edge of the first icon; the panel's rest edges are the
     // background bounds). The growth is split between both ends, so far
     // icons and the background edges stay still while the pointer moves.
-    readonly property var zoomLayout: SettingsWindow.zoomLayout(
-        count, 0,
-        iconPx, gapPx,
-        -1, 0,
-        -restStart, restContentLength + restEnd,
-        1.0 + (maxZoomFactor - 1.0) * zoomAmount,
-        zoomStyle,
-        zoomAmount > 0,
-        cursor, -Infinity, Infinity)
+    readonly property var zoomLayout: _layoutAt(cursor, zoomAmount)
+    function _layoutAt(position, amount) {
+        return SettingsWindow.zoomLayout(
+            count, 0,
+            iconPx, gapPx,
+            _zoned ? zoneBoundary : -1, zoneGapPx,
+            -restStart, restContentLength + restEnd,
+            1.0 + (maxZoomFactor - 1.0) * amount,
+            zoomStyle, zoomSpreadFactor,
+            amount > 0,
+            position, -Infinity, Infinity)
+    }
 
     SequentialAnimation {
         id: pulseAnimation
-        running: dock.pulse && dock.active
+        running: dock.pulse && dock.active && Kirigami.Units.longDuration > 0
         loops: Animation.Infinite
         onRunningChanged: if (!running) dock._pulseOn = false
 
@@ -283,21 +370,55 @@ Item {
     onZoomInDurationChanged: _restartPulse()
     onZoomOutDurationChanged: _restartPulse()
 
+    // --- Running dots (DockItem.qml, kept readable on any panel) ---
+
+    // The panel as seen over a mid-tone wallpaper.
+    readonly property color _solidPanelColor: _composite(background.panelColor, "#808080")
+    readonly property color _dotColor: _readableOnPanel(Qt.alpha(Kirigami.Theme.textColor, 0.8))
+    readonly property color _minimizedDotColor: _readableOnPanel(Qt.alpha(Kirigami.Theme.textColor, 0.4))
+    // The wallpaper shows through more than the panel does.
+    readonly property bool _clearPanel: background.panelColor.a < 0.5
+
+    function _mix(from, to, amount) {
+        return Qt.rgba(from.r + (to.r - from.r) * amount,
+                       from.g + (to.g - from.g) * amount,
+                       from.b + (to.b - from.b) * amount, 1.0)
+    }
+    function _composite(top, bottom) {
+        return _mix(Qt.color(bottom), top, top.a)
+    }
+    // WCAG relative luminance.
+    function _luminance(c) {
+        const linear = v => v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
+        return 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+    }
+    /// `ink` on the panel, moved towards black or white until it stands out.
+    /// A light ink stays light and a dark one dark wherever that can work.
+    function _readableOnPanel(ink) {
+        // Above the required 3:1, since the real wallpaper tints the panel.
+        const wanted = 3.5
+        const panel = _luminance(_solidPanelColor)
+        const start = _composite(ink, _solidPanelColor)
+        const whiteWorks = 1.05 / (panel + 0.05) >= wanted
+        const blackWorks = (panel + 0.05) / 0.05 >= wanted
+        const lighter = _luminance(start) > panel ? whiteWorks : !blackWorks
+        const end = Qt.color(lighter ? "#ffffff" : "#000000")
+        let result = start
+        for (let step = 1; step <= 10; ++step) {
+            const own = _luminance(result)
+            if ((Math.max(own, panel) + 0.05) / (Math.min(own, panel) + 0.05) >= wanted) {
+                break
+            }
+            result = _mix(start, end, step / 10)
+        }
+        return result
+    }
+
+    /// Part of the space beside the icons that the border takes, with 1 px
+    /// clear of it (DockItem.qml).
+    readonly property real borderReach: borderEnabled ? background.strokeWidth / unit + 1 : 0
+
     // --- Panel background (mirrors computeBackgroundColor()) ---
-
-    Item {
-        id: headerColors
-        visible: false
-        Kirigami.Theme.colorSet: Kirigami.Theme.Header
-        Kirigami.Theme.inherit: false
-    }
-
-    Item {
-        id: accentColors
-        visible: false
-        Kirigami.Theme.colorSet: Kirigami.Theme.Selection
-        Kirigami.Theme.inherit: false
-    }
 
     Item {
         id: background
@@ -306,10 +427,11 @@ Item {
             || (dock.backgroundStyle === 2 && dock.tintedBlur)) && dock.backdrop !== null
         readonly property color baseColor: dock.backgroundStyle === 2 && !dock.useSystemColor
             ? dock.tintColor
-            : (dock.useAccentColor ? accentColors.Kirigami.Theme.backgroundColor
-                                   : headerColors.Kirigami.Theme.backgroundColor)
+            : (dock.useAccentColor ? SettingsWindow.accentPanelColor : SettingsWindow.systemPanelColor)
         readonly property color panelColor: Qt.alpha(baseColor, dock.backgroundStyle === 1 ? 0.0 : dock.backgroundOpacity)
         readonly property real radius: Math.min(dock.thickness / 2, dock.cornerRadius * dock.unit)
+        // At least one pixel, so the border stays visible in small previews.
+        readonly property real strokeWidth: Math.max(1, dock.borderWidth * dock.unit)
 
         // Rests on the panel extent and grows by the zoom layout's growth
         // on each side (Parabolic only; In place never grows it).
@@ -320,7 +442,6 @@ Item {
         y: dock.vertical ? -leadingGrowth : 0
         width: dock.vertical ? dock.thickness : dock.length + leadingGrowth + trailingGrowth
         height: dock.vertical ? dock.length + leadingGrowth + trailingGrowth : dock.thickness
-        visible: dock.backgroundStyle !== 1
 
         ShaderEffectSource {
             id: backdropSource
@@ -329,13 +450,20 @@ Item {
             sourceRect: Qt.rect(dock.x + background.x, dock.y + background.y, background.width, background.height)
         }
 
-        Rectangle {
+        // Blur only the fill, not what shows through a translucent border
+        // (computeBlurRegion() in the dock).
+        Item {
             id: backgroundMask
             anchors.fill: parent
             visible: false
-            radius: background.radius
-            color: Kirigami.Theme.textColor
             layer.enabled: background.blurred
+
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: dock.borderEnabled ? background.strokeWidth : 0
+                radius: Math.max(0, background.radius - anchors.margins)
+                color: Kirigami.Theme.textColor
+            }
         }
 
         MultiEffect {
@@ -352,26 +480,18 @@ Item {
             maskSpreadAtMin: 1.0
         }
 
-        Rectangle {
+        // The dock's own surface.
+        PanelBackground {
             anchors.fill: parent
-            visible: dock.backgroundStyle !== 3
-            radius: background.radius
-            color: background.panelColor
-        }
-
-        // Acrylic: the dock's own tint + noise overlay (see main.qml).
-        ShaderEffect {
-            anchors.fill: parent
-            visible: dock.backgroundStyle === 3
-            property real tintR: background.panelColor.r
-            property real tintG: background.panelColor.g
-            property real tintB: background.panelColor.b
-            property real tintOpacity: background.panelColor.a
-            property real noiseStrength: 0.02
-            property real resX: width
-            property real resY: height
-            property real cornerRadius: background.radius
-            fragmentShader: "qrc:/qml/shaders/acrylic_overlay.frag.qsb"
+            fillColor: background.panelColor
+            acrylic: dock.backgroundStyle === 3
+            cornerRadius: background.radius
+            borderEnabled: dock.borderEnabled
+            borderWidth: background.strokeWidth
+            // Mirrors computeBorderColor().
+            borderColor: dock.borderColorSource === 2 ? dock.borderColor
+                : dock.borderColorSource === 1 ? SettingsWindow.accentPanelColor
+                                               : SettingsWindow.systemPanelColor
         }
 
         // Liquid-glass specular overlay for the Tinted glass effect
@@ -399,7 +519,7 @@ Item {
 
         Repeater {
             id: repeater
-            model: dock.apps
+            model: dock._icons
 
             Item {
                 id: slot
@@ -416,16 +536,19 @@ Item {
                 readonly property real slotLength: dock.zoomStyle === 1 ? dock.iconPx : dock.iconPx * zoomScale
                 // Slot centre = rest centre + the layout's centre shift.
                 readonly property real primaryCenter: index * dock.pitch + dock.iconPx / 2 + zoomOffset
-                readonly property string windowState: modelData.state ?? "launcher"
-                readonly property int chatState: dock._chatStateFor(modelData)
-                readonly property int badgeCount: dock._badgeCountFor(modelData)
-                readonly property bool numericBadge:
-                    badgeCount > 0 && dock.badgeDisplayMode !== 2
-                readonly property bool chatStateDot:
-                    badgeCount === 0
-                    && (chatState === 2
-                        || (chatState === 1 && dock.badgeDisplayMode !== 2))
-                readonly property bool showBadge: numericBadge || chatStateDot
+                    + (dock._zoned && index >= dock.zoneBoundary ? dock.zoneGapPx : 0)
+                readonly property bool emphasized: dock.opaqueFocus && index === dock.focusIndex
+                    && (dock.hoveredIndex >= 0 || dock.pulse)
+                readonly property string windowState: {
+                    const state = modelData.state ?? "launcher"
+                    return emphasized && state !== "active" ? "inactive" : state
+                }
+                // 0 = opacity of the window state, 1 = opaque.
+                property real emphasis: emphasized ? 1 : 0
+                Behavior on emphasis {
+                    NumberAnimation { duration: Kirigami.Units.shortDuration; easing.type: Easing.OutCubic }
+                }
+                readonly property bool calling: index === dock.callingIndex
                 readonly property Item iconBox: box
 
                 x: dock.vertical ? 0 : primaryCenter - slotLength / 2
@@ -455,6 +578,7 @@ Item {
                     scale: slot.zoomScale / Math.max(1.0, dock.maxZoomFactor)
 
                     Kirigami.Icon {
+                        id: appIcon
                         anchors.centerIn: parent
                         // Simulated internal padding of padded icons, which
                         // icon size normalization removes in the dock.
@@ -463,60 +587,69 @@ Item {
                         height: width
                         source: slot.modelData.icon
                         fallback: slot.modelData.fallback ?? "application-x-executable"
-                        visible: slot.index !== dock.hiddenIconIndex
-                        opacity: slot.windowState === "active" ? dock.opacityActive
+                        visible: slot.index !== dock.hiddenIconIndex && !slot.calling
+                        readonly property real stateOpacity: slot.windowState === "active" ? dock.opacityActive
                             : slot.windowState === "minimized" ? dock.opacityMinimized
                             : dock.opacityInactive
+                        opacity: stateOpacity + (1 - stateOpacity) * slot.emphasis
+                    }
+
+                    Loader {
+                        id: callingIcon
+                        anchors.centerIn: parent
+                        active: slot.calling
+                        sourceComponent: AttentionIconSample {
+                            width: appIcon.width
+                            iconSource: appIcon.source
+                            iconFallback: appIcon.fallback
+                            baseOpacity: appIcon.opacity
+                            edge: dock.edge
+                            animationType: DockSettings.attentionAnimation
+                            playing: dock.callPlaying
+                        }
                     }
                 }
 
-                // Running indicator between the icon and the screen edge
-                // (launchers have none).
-                Rectangle {
-                    readonly property real gap: (dock.edgePadPx - width) / 2
-                    visible: slot.windowState !== "launcher"
-                    width: Math.max(2, Math.round(dock.iconPx / 10))
-                    height: width
-                    radius: width / 2
-                    x: dock.vertical ? (dock.edge === 2 ? -dock.edgePadPx + gap : slot.width + gap) : (slot.width - width) / 2
-                    y: dock.vertical ? (slot.height - height) / 2 : (dock.edge === 0 ? -dock.edgePadPx + gap : slot.height + gap)
-                    color: dock.useCustomIndicatorColors
-                        ? (slot.windowState === "active" ? dock.indicatorActiveColor : dock.indicatorInactiveColor)
-                        : (slot.windowState === "active" ? Kirigami.Theme.highlightColor : Kirigami.Theme.textColor)
-                    opacity: slot.windowState === "active" ? 1.0 : slot.windowState === "minimized" ? 0.35 : 0.6
-                }
-
-                // Badge (DockItem.qml): number or dot at the icon's corner.
-                Rectangle {
-                    objectName: "miniDockBadge"
-                    z: 2
-                    visible: slot.showBadge
-                    width: Math.round(box.width * (slot.numericBadge ? 0.38 : 0.18))
-                    height: width
-                    radius: width / 2
-                    x: dock._badgeOnLeft ? box.x - width * 0.2 : box.x + box.width - width * 0.8
-                    y: box.y - height * 0.2
-                    color: dock._badgeColorFor(slot.modelData)
-
-                    QQC2.Label {
-                        objectName: "miniDockBadgeLabel"
-                        visible: slot.numericBadge
-                        anchors.centerIn: parent
-                        width: parent.width - 2
-                        height: parent.height - 2
-                        text: slot.badgeCount > 99 ? "99+" : String(slot.badgeCount)
-                        color: dock._badgeTextColorFor(slot.modelData)
-                        font.pixelSize: Math.max(1, parent.height * 0.55)
-                        font.bold: true
-                        fontSizeMode: Text.Fit
-                        minimumPixelSize: 4
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                        Accessible.ignored: true
+                Loader {
+                    z: 1
+                    active: slot.index !== dock.hiddenIconIndex
+                    sourceComponent: MiniDockDecorations {
+                        miniDock: dock
+                        zoomScale: slot.zoomScale
+                        iconX: box.x
+                        iconY: box.y
+                        windowState: slot.windowState
+                        windowCount: dock.windowsPerApp || (slot.modelData.windows ?? 1)
+                        badgeCount: dock.badges ? dock._badgeCountFor(slot.modelData) + (slot.calling ? 1 : 0) : 0
+                        chatState: dock.badges ? dock._chatStateFor(slot.modelData) : 0
+                        urgent: dock.badges && slot.calling
+                        attention: slot.calling && dock.callPlaying && DockSettings.attentionAnimation === 5
+                        blinkOpacity: callingIcon.item?.dotBlinkOpacity ?? 1
+                        audio: slot.index === dock.playingIndex ? 1 : 0
                     }
                 }
             }
         }
+    }
+
+    // Divider between pinned and running apps, in the middle of their gap.
+    Rectangle {
+        readonly property Item before: dock._zoned && repeater.count > dock.zoneBoundary
+            ? repeater.itemAt(dock.zoneBoundary - 1) : null
+        readonly property Item after: dock._zoned && repeater.count > dock.zoneBoundary
+            ? repeater.itemAt(dock.zoneBoundary) : null
+        readonly property real middle: !before || !after ? 0
+            : dock.vertical ? (before.y + before.height + after.y) / 2
+            : (before.x + before.width + after.x) / 2
+        readonly property real span: Math.min(dock.iconPx, Kirigami.Units.gridUnit * 2 * dock.unit)
+
+        visible: before !== null && after !== null
+        opacity: dock.zoneOpening
+        x: row.x + (dock.vertical ? (dock.iconPx - width) / 2 : Math.round(middle - 0.5))
+        y: row.y + (dock.vertical ? Math.round(middle - 0.5) : (dock.iconPx - height) / 2)
+        width: dock.vertical ? span : 1
+        height: dock.vertical ? 1 : span
+        color: Qt.alpha(dock._dotColor, 0.5)
     }
 
     // --- Measurement markers (geometry only, never drawn) ---
@@ -545,17 +678,38 @@ Item {
     }
 
     // Pointer tracking over the panel plus the zoom overflow away from the
-    // edge, which is the dock's input region while it is hovered.
+    // edge, which is the dock's input region while it is hovered. A panel
+    // that poses zoomed is longer: covered at its full zoomed length, because
+    // its ends draw back once the zoom is on an outer icon or released.
     MouseArea {
         id: hoverArea
-        x: dock.edge === 3 ? -dock.zoomOverflow : 0
-        y: dock.edge === 1 ? -dock.zoomOverflow : 0
-        width: dock.width + (dock.vertical ? dock.zoomOverflow : 0)
-        height: dock.height + (dock.vertical ? 0 : dock.zoomOverflow)
+
+        readonly property var pose: dock.posesZoomed && dock.maxZoomFactor > 1.0
+            ? dock._layoutAt(dock._positionOf(dock.middleIndex), 1) : null
+        readonly property real leading: pose?.leadingGrowth ?? 0
+        readonly property real trailing: pose?.trailingGrowth ?? 0
+
+        x: dock.vertical ? (dock.edge === 3 ? -dock.zoomOverflow : 0) : -leading
+        y: dock.vertical ? -leading : (dock.edge === 1 ? -dock.zoomOverflow : 0)
+        width: dock.width + (dock.vertical ? dock.zoomOverflow : leading + trailing)
+        height: dock.height + (dock.vertical ? leading + trailing : dock.zoomOverflow)
         hoverEnabled: true
         acceptedButtons: Qt.NoButton
-        onPositionChanged: mouse => {
-            dock._mouseCursor = (dock.vertical ? mouse.y + y : mouse.x + x) - dock.restStart
+        function track() {
+            if (dock.followsPointer && containsMouse) {
+                const slot = dock._slotAt((dock.vertical ? mouseY + y : mouseX + x) - dock.restStart)
+                // Past the resting panel an end of the pose zooms its icon.
+                const target = pose ? Math.max(0, Math.min(dock.count - 1, slot)) : slot
+                if (dock.zoomAmount > 0 && (dock._tracking || (dock._posed && dock._pointerShare > 0))) {
+                    pointerGlide.moveTo(target)
+                } else {
+                    pointerGlide.position = target
+                }
+                dock._tracking = true
+            }
         }
+        // Entering does not report a position change.
+        onEntered: track()
+        onPositionChanged: track()
     }
 }
