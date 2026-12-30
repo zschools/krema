@@ -3,8 +3,13 @@
 
 #include "qmltestmocks.h"
 
+#include "config/decorations.h"
+
+#include "utils/pointerglide.h"
 #include "utils/surfacegeometry.h"
 #include "utils/zoomlayoutvariant.h"
+
+#include <Kirigami/Platform/Units>
 
 #include <QMetaEnum>
 #include <QQmlEngine>
@@ -16,6 +21,7 @@ MockTasksModel::MockTasksModel(QObject *parent)
     : QStandardItemModel(parent)
 {
     m_roleNames.insert(Qt::DisplayRole, QByteArrayLiteral("display"));
+    m_roleNames.insert(Qt::UserRole + 0x1100, QByteArrayLiteral("IsBackground"));
     const QMetaEnum roles = QMetaEnum::fromType<MockAbstractTasksModel::AdditionalRoles>();
     for (int i = 0; i < roles.keyCount(); ++i) {
         m_roleNames.insert(roles.value(i), QByteArray(roles.key(i)));
@@ -27,6 +33,11 @@ MockTasksModel::MockTasksModel(QObject *parent)
 QHash<int, QByteArray> MockTasksModel::roleNames() const
 {
     return m_roleNames;
+}
+
+QVariant MockTasksModel::data(const QModelIndex &index, int role) const
+{
+    return QStandardItemModel::data(index.isValid() ? index : this->index(0, 0), role);
 }
 
 int MockTasksModel::count() const
@@ -133,7 +144,8 @@ void MockTasksModel::reset()
 QVariant MockTasksModel::get(int row, const QString &roleName, int childRow) const
 {
     const int role = roleForName(roleName);
-    return role >= 0 ? data(makeModelIndex(row, childRow), role) : QVariant();
+    const QModelIndex index = makeModelIndex(row, childRow);
+    return role >= 0 && index.isValid() ? data(index, role) : QVariant();
 }
 
 QModelIndex MockTasksModel::makeModelIndex(int row, int childRow) const
@@ -185,6 +197,7 @@ QVariantMap ZoomLayoutEngine::zoomLayout(int count,
                                          qreal restBackgroundEnd,
                                          qreal maxZoomFactor,
                                          int style,
+                                         qreal spread,
                                          bool active,
                                          qreal cursor,
                                          qreal minEdge,
@@ -201,6 +214,7 @@ QVariantMap ZoomLayoutEngine::zoomLayout(int count,
                                     restBackgroundEnd,
                                     maxZoomFactor,
                                     style,
+                                    spread,
                                     active,
                                     cursor,
                                     minEdge,
@@ -212,6 +226,14 @@ int ZoomLayoutEngine::surfaceHeight(int iconSize, int padding, qreal maxZoomFact
     return krema::surfaceHeight(iconSize, padding, maxZoomFactor, tooltipReserve, floatingPadding);
 }
 
+void AnimationSpeed::set(int shortDuration, int longDuration)
+{
+    auto *units = qmlEngine(this)->singletonInstance<Kirigami::Platform::Units *>("org.kde.kirigami.platform", "Units");
+    Q_ASSERT(units);
+    units->setShortDuration(shortDuration);
+    units->setLongDuration(longDuration);
+}
+
 void registerMockTypes()
 {
     // The mocks/ import path carries a type-less qmldir for these URIs, which
@@ -219,7 +241,13 @@ void registerMockTypes()
     qmlRegisterUncreatableType<MockAbstractTasksModel>("org.kde.taskmanager", 0, 1, "AbstractTasksModel", QStringLiteral("Role enum holder"));
     qmlRegisterType<MockScreencastingRequest>("org.kde.taskmanager", 0, 1, "ScreencastingRequest");
     qmlRegisterType<MockPipeWireSourceItem>("org.kde.pipewire", 0, 1, "PipeWireSourceItem");
+    krema::PointerGlide::registerType();
+    qmlRegisterUncreatableType<krema::Decoration>("com.bhyoo.krema", 1, 0, "Decoration", QStringLiteral("Part of a DecorationSet"));
+    qmlRegisterType<krema::DecorationSet>("com.bhyoo.krema", 1, 0, "DecorationSet");
     qmlRegisterType<MockTasksModel>("krema.test", 1, 0, "MockTasksModel");
+    qmlRegisterSingletonType<AnimationSpeed>("krema.test", 1, 0, "AnimationSpeed", [](QQmlEngine *, QJSEngine *) -> QObject * {
+        return new AnimationSpeed;
+    });
     qmlRegisterSingletonType<ZoomLayoutEngine>("krema.test", 1, 0, "ZoomLayoutEngine", [](QQmlEngine *, QJSEngine *) -> QObject * {
         return new ZoomLayoutEngine;
     });

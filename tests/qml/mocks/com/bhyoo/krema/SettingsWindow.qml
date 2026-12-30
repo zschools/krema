@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Krema Contributors
+
+// Mock of SettingsWindow (production: context property of the settings
+// window's engine). Holds what MiniDock, DesktopStage and SettingsPage read;
+// nothing here changes, so there is nothing to reset.
+pragma Singleton
+import QtQuick
+import krema.test
+
+QtObject {
+    readonly property var previewApps: [
+        { icon: "org.kde.dolphin", fallback: "system-file-manager", name: "Dolphin", state: "inactive", windows: 3, badge: 0, padding: 1.0, launcher: 0 },
+        { icon: "org.kde.konsole", fallback: "utilities-terminal", name: "Konsole", state: "active", badge: 0, padding: 1.0, launcher: 1 },
+        { icon: "org.kde.kate", fallback: "accessories-text-editor", name: "Kate", state: "minimized", badge: 0, padding: 0.82, launcher: 2 },
+        { icon: "firefox", fallback: "org.kde.falkon", name: "Firefox", state: "inactive", windows: 2, badge: 0, padding: 1.0, launcher: 3 },
+        { icon: "systemsettings", fallback: "preferences-system", name: "System Settings", state: "launcher", badge: 3, padding: 0.88, launcher: 4 }
+    ]
+    readonly property var dockApps: previewApps
+    property bool trashAvailable: true
+    readonly property color systemPanelColor: "#31363b"
+    readonly property color accentPanelColor: "#3daee9"
+    readonly property color customBorderColor: "#80ffffff"
+
+    readonly property url wallpaperUrl: ""
+    readonly property size screenSize: Qt.size(1920, 1080)
+    readonly property real screenAspect: screenSize.width / screenSize.height
+
+    readonly property var zoomOverrides: []
+    readonly property real highestZoomFactor: 8.0
+    readonly property bool canUndo: false
+    readonly property bool canRedo: false
+    readonly property var undoKeys: []
+    readonly property var redoKeys: []
+    readonly property int revision: 0
+
+    function isDefault(keys) {
+        return true
+    }
+
+    // Production SettingsWindow::zoomLayout (krema::computeDockZoom), not a copy.
+    function zoomLayout(count, restStart, iconSize, spacing, boundary, boundaryGap,
+                        restBackgroundStart, restBackgroundEnd, maxZoomFactor, style, spread,
+                        active, cursor, minEdge, maxEdge) {
+        return ZoomLayoutEngine.zoomLayout(count, restStart, iconSize, spacing, boundary,
+                                           boundaryGap, restBackgroundStart, restBackgroundEnd,
+                                           maxZoomFactor, style, spread, active, cursor,
+                                           minEdge, maxEdge)
+    }
+}

@@ -7,12 +7,13 @@
 - ctx-pin-unpin: Toggle pin/unpin app in dock
 - ctx-new-instance: Launch new instance from menu
 - ctx-close: Close all windows of the app
-- ctx-settings: Open settings dialog from menu
+- ctx-settings: Open settings dialog from the dock menu and from every app menu
 - ctx-quit: Quit Krema from the empty-area dock menu only
 - ctx-app-name: App name shown as header in menu
 - ctx-task-zones: Pin and unpin live tasks between zones without duplicate dock items
 - ctx-desktop-actions: The app's .desktop file actions (e.g. "New Private Window") launch from the menu
 - ctx-hover-hold: Hovered item keeps its zoom and its window preview stays closed while the menu is open
+- ctx-trash: Open and Empty Trash from the menu of the Trash item
 - ctx-keyboard-dock: Shift+F10 or Shift+Menu opens dock actions during keyboard navigation
 
 ## Affected Files
@@ -29,6 +30,8 @@
 - src/qml/SettingsDialog.qml
 - src/config/krema.kcfg
 - src/models/dockmodel.h
+- src/models/trashmanager.h
+- src/models/trashmanager.cpp
 - src/models/dockmodel.cpp
 - src/shell/previewcontroller.h
 - src/shell/previewcontroller.cpp
@@ -61,11 +64,12 @@ entries with the keyboard (Down/Return) or by position on a screenshot.
 
 **Expected:**
 - Native KDE context menu appears (QMenu / Breeze styled)
-- Menu header shows app name
-- Menu items (top to bottom): AppName, [the app's .desktop actions, then a
+- No app-name header
+- Menu items (top to bottom): [the app's .desktop actions, then a
   separator — only when the app declares visible actions, see CTX-008],
-  Pin/Unpin, New Instance, Close
-- Settings..., About Krema, Quit, and Quit Krema never appear in an application's menu
+  Pin/Unpin, New Instance, separator, About Krema, Quit, Krema Settings...,
+  separator, [per-window titles for a grouped app], Close / Close All
+  (running apps, last)
 
 **Menu item positions** (approximate y-offsets from menu top):
 - AppName: +0px
@@ -74,7 +78,7 @@ entries with the keyboard (Down/Return) or by position on a screenshot.
 - Close: +90px
 
 **Verification:** screenshot only (menu visible with expected entries)
-**Automated:** tests/appium/test_04_context_menu.py::test_ctx001_right_click_opens_native_menu_at_the_item (QMenu is outside AT-SPI). tests/integration/test_settings_lifecycle.cpp [context-menu] checks native task menus exclude all dock-wide actions.
+**Automated:** tests/appium/test_04_context_menu.py::test_ctx001_right_click_opens_native_menu_at_the_item (QMenu is outside AT-SPI). tests/integration/test_settings_lifecycle.cpp [context-menu] checks the fork menu order (About Krema, Quit, Krema Settings... above the close actions).
 
 ---
 
@@ -124,6 +128,20 @@ entries with the keyboard (Down/Return) or by position on a screenshot.
 **Expected:** The dock menu opens and Settings appears; application pinning is unchanged. The click remains inside the panel but outside delegate hit spans, including the secondary span when wide spacing expands a primary hit slot. If clearing hover auto-hides the dock, restore visibility without keyboard-selecting an icon before approaching the padding.
 
 **Automated:** tests/appium/test_04_context_menu.py::test_ctx012_padding_after_zoom_opens_dock_settings (24 pointer-interaction cases with an Always Visible fixture; Settings-window and saved-pin checks verify the routing effect); tests/appium/test_context_menu_geometry.py (inner padding and neutral-point constraints). The AutoHide visibility-restoration clause above remains manual. Rerunning the current helper is pending.
+
+---
+
+## TC CTX-013: App Menu Opens Settings
+
+**Precondition:** Dock visible; repeat with a pinned launcher that is not running and with a running app.
+
+**Steps:**
+1. Right-click the app's icon.
+2. Choose Krema Settings... (above Close for a running app).
+
+**Expected:** The settings window opens with keyboard focus. The app is neither launched, closed nor unpinned.
+
+**Automated:** tests/appium/test_04_context_menu.py::test_ctx013_app_menu_opens_settings (launcher and running-app variants)
 
 ---
 
@@ -217,12 +235,12 @@ entries with the keyboard (Down/Return) or by position on a screenshot.
 6. Check the AT-SPI tree for the "Icon size" control
 
 **Expected:**
-- Settings window titled "Settings" opens as separate window, on the Icons page
-- Sidebar pages: Icons, Layout & Position, Panel Style, Shadow, Animations & Badges, Behavior, Monitors & Desktops, Window Preview, About Krema, About KDE
-- FormCard-based layout with sliders, card pickers, switches, spin boxes and combo boxes
+- Settings window titled "Settings" opens as separate window, on the Size & Zoom page
+- Sidebar pages: Size & Zoom, Position, Look, Light & Shadow, Attention & Badges, Behavior, Displays & Desktops, Window Previews, About
+- Stage with dock handles above grouped cards of card pickers, switches, and timelines
 - Settings UI is fully accessible via AT-SPI
 
-**Verification:** window list (krema window count +1), AT-SPI (FormCard widgets), screenshot (dialog layout)
+**Verification:** window list (krema window count +1), AT-SPI (page list, handles, card pickers), screenshot (dialog layout)
 
 **Automated:** tests/appium/test_04_context_menu.py::test_ctx006_settings_entry_opens_the_settings_window
 
@@ -346,3 +364,26 @@ window, so it is a task with a window preview.
 widths through `painted_rect`), screenshot (menu entry highlight), krema's
 `WAYLAND_DEBUG` log (`wl_seat.capabilities` without pointer at start)
 **Automated:** tests/appium/test_04_context_menu.py::test_ctx009_zoom_and_hover_hold_while_menu_is_open, tests/appium/test_04_context_menu.py::test_ctx009_zoom_releases_when_menu_closes_away_from_the_dock (skip without ScreenShot2 capture; the tooltip is not asserted), tests/appium/test_04_context_menu.py::test_ctx009_zoom_holds_on_the_first_menu_after_starting_without_a_mouse (variant)
+
+---
+
+## TC CTX-TRASH: Trash Menu Empties the Trash After a Confirmation
+
+**Precondition:** `ShowTrash=true`; one file in the Trash; `kiorc` has `[Confirmations] ConfirmEmptyTrash=false`.
+
+**Steps:**
+1. Right-click the Trash item.
+2. Choose **Empty Trash** and cancel KDE's confirmation dialog.
+3. Choose **Empty Trash** again and confirm.
+4. Right-click the Trash item and choose **Krema Settings...**, the last entry.
+
+**Expected:**
+- The menu has the header "Trash", the entries Open and Empty Trash and, after a separator
+  like in app menus, Krema Settings....
+- Canceling keeps the file and the "Contains items" state.
+- Confirming removes the file; the item turns to "Empty" and Empty Trash is disabled.
+- Krema Settings... opens the settings window with keyboard focus.
+
+**Verification:** Home trash directory, KWin (menu and dialog windows), AT-SPI description of the item
+
+**Automated:** tests/appium/test_13_trash.py::test_trash_receives_a_file_and_is_emptied, ::test_trash_menu_opens_settings

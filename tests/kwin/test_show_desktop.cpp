@@ -24,6 +24,9 @@
 // Must run under run-with-kwin.sh with KREMA_TEST_KWIN_EFFECTS pointing at
 // tests/kwin/effects.
 
+#include "../isolatedsession.h"
+
+#include "config/decorations.h"
 #include "krema.h"
 #include "models/dockmodel.h"
 #include "models/launcherentrytracker.h"
@@ -93,6 +96,7 @@ App &app()
             QQmlEngine::setObjectOwnership(settings, QQmlEngine::CppOwnership);
             return settings;
         });
+        krema::registerDecorations(settings);
         auto *tracker = a->tracker.get();
         qmlRegisterSingletonType<krema::NotificationTracker>("com.bhyoo.krema", 1, 0, "NotificationTracker", [tracker](QQmlEngine *, QJSEngine *) -> QObject * {
             QQmlEngine::setObjectOwnership(tracker, QQmlEngine::CppOwnership);
@@ -369,6 +373,8 @@ TEST_CASE("Show Desktop keeps the dock visible", "[show-desktop]")
 
 int main(int argc, char *argv[])
 {
+    krema::test::requireIsolatedSession();
+
     if (argc > 1 && qstrcmp(argv[1], kControlArg) == 0) {
         return runControlWindow(argc, argv);
     }

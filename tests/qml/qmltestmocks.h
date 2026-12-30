@@ -66,6 +66,8 @@ public:
     explicit MockTasksModel(QObject *parent = nullptr);
 
     QHash<int, QByteArray> roleNames() const override;
+    /// Like TaskManager::TasksModel, answers for some task when the index is invalid.
+    QVariant data(const QModelIndex &index, int role) const override;
 
     int count() const;
     int activateRequests() const;
@@ -138,7 +140,14 @@ public:
     using QQuickItem::QQuickItem;
     bool ready() const
     {
-        return false;
+        return m_ready;
+    }
+    Q_INVOKABLE void setReady(bool ready)
+    {
+        if (ready != m_ready) {
+            m_ready = ready;
+            Q_EMIT readyChanged();
+        }
     }
     int state() const
     {
@@ -153,6 +162,7 @@ Q_SIGNALS:
 private:
     quint32 m_nodeId = 0;
     bool m_allowDmaBuf = false;
+    bool m_ready = false;
 };
 
 // Production DockView::zoomLayout() without the window: same arguments, same
@@ -173,10 +183,23 @@ public:
                                        qreal restBackgroundEnd,
                                        qreal maxZoomFactor,
                                        int style,
+                                       qreal spread,
                                        bool active,
                                        qreal cursor,
                                        qreal minEdge,
                                        qreal maxEdge) const;
+};
+
+// Plasma's animation speed: writes the durations of Kirigami.Units, which are
+// read-only in QML.
+class AnimationSpeed : public QObject
+{
+    Q_OBJECT
+
+public:
+    using QObject::QObject;
+
+    Q_INVOKABLE void set(int shortDuration, int longDuration);
 };
 
 void registerMockTypes();

@@ -11,7 +11,10 @@
 //
 // Must run under run-with-kwin.sh with KREMA_TEST_OUTPUT_COUNT=3.
 
+#include "../isolatedsession.h"
+
 #include "app/application.h"
+#include "config/decorations.h"
 #include "krema.h"
 #include "models/dockmodel.h"
 #include "models/launcherentrytracker.h"
@@ -43,11 +46,33 @@
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTest>
+#include <QTimer>
 #include <QtQml>
 
+#include <algorithm>
 #include <memory>
 
 // Static library resources must be initialized from the global namespace.
+namespace krema
+{
+
+/// Follow Active switches are driven by window activation and pointer motion;
+/// this runs one directly (friend of MultiDockManager).
+class MultiDockManagerTestAccess
+{
+public:
+    static QScreen *activeScreen(const MultiDockManager &manager)
+    {
+        return manager.m_activeScreen;
+    }
+    static void setActiveScreen(MultiDockManager &manager, QScreen *screen)
+    {
+        manager.setActiveScreen(screen);
+    }
+};
+
+} // namespace krema
+
 static void initResources()
 {
     Q_INIT_RESOURCE(qml);
@@ -86,6 +111,7 @@ App &app()
             QQmlEngine::setObjectOwnership(settings, QQmlEngine::CppOwnership);
             return settings;
         });
+        krema::registerDecorations(settings);
         auto *tracker = a->tracker.get();
         qmlRegisterSingletonType<krema::NotificationTracker>("com.bhyoo.krema", 1, 0, "NotificationTracker", [tracker](QQmlEngine *, QJSEngine *) -> QObject * {
             QQmlEngine::setObjectOwnership(tracker, QQmlEngine::CppOwnership);
@@ -504,6 +530,75 @@ TEST_CASE(
     CHECK(savedSelection() == QStringList{selected});
 }
 
+// Unplugging the output with the Follow Active dock used to leave a dangling
+// QScreen behind until the topology update; a window activated on another
+// output in that time crashed Krema (found with AddressSanitizer for #90).
+TEST_CASE("Unplugging the Follow Active output while the dock switches screens", "[follow-active][hotplug]")
+{
+    using Access = krema::MultiDockManagerTestAccess;
+    REQUIRE(QGuiApplication::screens().size() == 3);
+    auto *order = krema::OutputOrderMonitor::instance();
+    REQUIRE(QTest::qWaitFor(
+        [order] {
+            return order->orderReady();
+        },
+        kTimeoutMs));
+    const auto originalPrimary = order->primaryScreen()->name();
+    auto names = screenNames();
+    names.removeAll(originalPrimary);
+    const auto removed = names.first();
+    const auto next = names.last();
+
+    auto &a = app();
+    a.settings->load();
+    a.settings->setMonitorMode(krema::MultiDockManager::FollowActive);
+    krema::MultiDockManager manager(a.settings.get(), a.model.get(), a.tracker.get());
+    manager.initialize();
+    Access::setActiveScreen(manager, screenNamed(removed));
+    REQUIRE(QTest::qWaitFor(
+        [&] {
+            auto *shell = shellNamed(manager, removed);
+            return shell && shell->view()->isExposed();
+        },
+        kTimeoutMs));
+
+    // Runs after the manager handled the removal, before its topology update.
+    bool switched = false;
+    QScreen *activeAfterRemoval = nullptr;
+    const auto connection = QObject::connect(qApp, &QGuiApplication::screenRemoved, &manager, [&] {
+        activeAfterRemoval = Access::activeScreen(manager);
+        QTimer::singleShot(0, &manager, [&] {
+            Access::setActiveScreen(manager, screenNamed(next));
+            switched = true;
+        });
+    });
+    const auto restoreOutput = qScopeGuard([&] {
+        QObject::disconnect(connection);
+        runKscreenDoctor({QStringLiteral("output.%1.enable").arg(removed)});
+        makePrimary(originalPrimary);
+    });
+    REQUIRE(runKscreenDoctor({QStringLiteral("output.%1.disable").arg(removed)}));
+    REQUIRE(QTest::qWaitFor(
+        [&] {
+            return switched;
+        },
+        kTimeoutMs));
+    CHECK(activeAfterRemoval == nullptr);
+
+    // The dock ends up visible on exactly one of the remaining outputs.
+    CHECK(QTest::qWaitFor(
+        [&] {
+            const auto shells = manager.shells();
+            return shells.size() == 2
+                && std::ranges::count_if(shells,
+                                         [](auto *shell) {
+                                             return shell->view()->isExposed();
+                                         })
+                == 1;
+        },
+        kTimeoutMs));
+}
+
 TEST_CASE(
     "Primary changes and unselected hotplug retain selected dock and "
     "preview surfaces",
@@ -667,6 +762,8 @@ TEST_CASE(
 
 int main(int argc, char *argv[])
 {
+    krema::test::requireIsolatedSession();
+
     qputenv("QT_WAYLAND_SHELL_INTEGRATION", "layer-shell");
 
     QApplication application(argc, argv);

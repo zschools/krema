@@ -6,11 +6,23 @@ pragma Singleton
 import QtQuick
 
 QtObject {
+    // 0=Top, 1=Bottom, 2=Left, 3=Right
+    property int edge: 1
+    property bool floating: true
+    property int floatingMargin: 8
+    // 0 = Panel Inherit, 1 = Transparent, 2 = Tinted, 3 = Acrylic
+    property int backgroundStyle: 0
+    property real backgroundOpacity: 0.6
+    property bool useAccentColor: false
+    property bool useSystemColor: true
+    property string tintColor: "#1e3a5f"
+    property bool iconNormalization: true
     property int iconSize: 48
     property int iconSpacing: 4
     property real maxZoomFactor: 1.6
     // 0 = Parabolic (neighbours move aside), 1 = InPlace
     property int zoomStyle: 0
+    property real zoomSpreadFactor: 1.2
     // 0 = Natural, 1 = Quick, 2 = Relaxed, 3 = Instant, 4 = Custom
     property int zoomAnimationPreset: 0
     // Custom preset timing (unscaled ms) and easing indices (see ZoomAnimationProfile).
@@ -18,6 +30,7 @@ QtObject {
     property int zoomOutDuration: 240
     property int zoomInEasing: 3
     property int zoomOutEasing: 3
+    property int zoomFollowDelay: 70
     property real iconOpacityActive: 1.0
     property real iconOpacityInactive: 0.8
     property real iconOpacityMinimized: 0.5
@@ -37,16 +50,34 @@ QtObject {
     property int floatingMarginReference: 1
     property bool reserveScreenSpace: true
     property bool autoStart: true
+    // 0 = Always visible, 1 = Auto hide, 2 = Dodge windows
+    property int visibilityMode: 0
+    property bool dodgeActiveOnly: false
+    property int showDelay: 200
+    property int hideDelay: 400
+    property int revealTriggerLocation: 0
+    property bool revealOnAttention: false
+    // Seconds; 0 = until the attention is cleared
+    property int attentionRevealDuration: 5
     property bool separateLaunchers: false
+    property bool showTrash: false
+    property int trashSlot: -1
+    property bool appMenuEnabled: false
+    // 0 = Start, 1 = End of the dock
+    property int appMenuPosition: 0
     property int attentionAnimation: 2
     property int attentionAnimationDuration: 5
-    property int badgeDisplayMode: 0
-    property int badgePosition: 0
-    property bool badgeUseAccentColor: true
-    property string badgeCustomColor: "#e93a40"
     property real otherDesktopOpacity: 0.4
+    property bool borderEnabled: false
+    property int borderWidth: 1
+    // 0 = System header, 1 = Accent, 2 = Custom
+    property int borderColorSource: 1
+    property string borderColor: "#80ffffff"
     property bool previewEnabled: true
+    property bool previewMediaControls: true
+    property bool backgroundPlayers: true
     property int previewHoverDelay: 500
+    property int previewHideDelay: 200
     property int singleWindowClickAction: 0
     property int groupedWindowClickAction: 0
     property int windowTitleMaxLength: 60
@@ -61,7 +92,8 @@ QtObject {
     property real shadowIntensity: 0.3
 
     // Restores every property listed in _resettable to its declared value.
-    readonly property var _resettable: ["iconSize", "iconSpacing", "maxZoomFactor", "zoomStyle", "zoomAnimationPreset", "zoomInDuration", "zoomOutDuration", "zoomInEasing", "zoomOutEasing", "iconOpacityActive", "iconOpacityInactive", "iconOpacityMinimized", "iconScale", "cornerRadius", "maximizedMargin", "panelPaddingTop", "panelPaddingRight", "panelPaddingBottom", "panelPaddingLeft", "tintedBlur", "tintedGlassIntensity", "useCustomIndicatorColors", "indicatorActiveColor", "indicatorInactiveColor", "floatingMarginReference", "reserveScreenSpace", "autoStart", "separateLaunchers", "attentionAnimation", "attentionAnimationDuration", "badgeDisplayMode", "badgePosition", "badgeUseAccentColor", "badgeCustomColor", "otherDesktopOpacity", "previewEnabled", "previewHoverDelay", "singleWindowClickAction", "groupedWindowClickAction", "windowTitleMaxLength", "previewThumbnailSize", "shadowEnabled", "shadowElevation", "shadowLightX", "shadowLightY", "shadowLightZ", "shadowLightRadius", "shadowColor", "shadowIntensity"]
+    readonly property var _resettable: ["edge", "visibilityMode", "dodgeActiveOnly", "showDelay", "hideDelay", "revealTriggerLocation",
+        "revealOnAttention", "attentionRevealDuration", "floating", "floatingMargin", "backgroundStyle", "backgroundOpacity", "useAccentColor", "useSystemColor", "tintColor", "iconNormalization", "iconSize", "iconSpacing", "maxZoomFactor", "zoomStyle", "zoomSpreadFactor", "zoomAnimationPreset", "zoomInDuration", "zoomOutDuration", "zoomInEasing", "zoomOutEasing", "zoomFollowDelay", "iconOpacityActive", "iconOpacityInactive", "iconOpacityMinimized", "iconScale", "cornerRadius", "floatingMarginReference", "reserveScreenSpace", "separateLaunchers", "showTrash", "trashSlot", "appMenuEnabled", "appMenuPosition", "attentionAnimation", "attentionAnimationDuration", "otherDesktopOpacity", "borderEnabled", "borderWidth", "borderColorSource", "borderColor", "previewEnabled", "previewHoverDelay", "previewHideDelay", "singleWindowClickAction", "groupedWindowClickAction", "previewThumbnailSize", "previewMediaControls", "backgroundPlayers", "shadowEnabled", "shadowElevation", "shadowLightX", "shadowLightY", "shadowLightZ", "shadowLightRadius", "shadowColor", "shadowIntensity", "maximizedMargin", "panelPaddingTop", "panelPaddingRight", "panelPaddingBottom", "panelPaddingLeft", "tintedBlur", "tintedGlassIntensity", "useCustomIndicatorColors", "indicatorActiveColor", "indicatorInactiveColor", "autoStart", "windowTitleMaxLength"]
     property var _defaults: ({})
     Component.onCompleted: {
         for (const k of _resettable) _defaults[k] = this[k]

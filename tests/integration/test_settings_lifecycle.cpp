@@ -8,6 +8,9 @@
 // compositor. Must run under run-with-kwin.sh, which provides WAYLAND_DISPLAY,
 // a private session bus and throwaway XDG directories.
 
+#include "../isolatedsession.h"
+
+#include "config/decorations.h"
 #include "krema.h"
 #include "models/dockcontextmenu.h"
 #include "models/dockmodel.h"
@@ -16,20 +19,24 @@
 #include "shell/dockshell.h"
 #include "shell/dockview.h"
 #include "shell/dockvisibilitycontroller.h"
-#include "shell/previewcontroller.h"
 #include "shell/edgetrigger.h"
 #include "shell/multidockmanager.h"
 #include "shell/outputordermonitor.h"
+#include "shell/previewcontroller.h"
 
 #include "config/screensettings.h"
 #include <catch2/catch_session.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <KAboutData>
+#include <KConfig>
+#include <KConfigGroup>
 
 #include <QAccessible>
 #include <QApplication>
+#include <QDir>
 #include <QFile>
+#include <QImage>
 #include <QMenu>
 #include <QPointer>
 #include <QQuickItem>
@@ -38,6 +45,8 @@
 #include <QScopeGuard>
 #include <QScreen>
 #include <QSet>
+#include <QSignalSpy>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QtQml>
@@ -46,6 +55,9 @@
 #include <functional>
 #include <limits>
 #include <memory>
+
+#include <sys/inotify.h>
+#include <unistd.h>
 
 // Static library resources must be initialized from the global namespace.
 static void initResources()
@@ -91,9 +103,11 @@ struct App {
     std::unique_ptr<MultiDockManager> manager;
 };
 
+App *g_app = nullptr;
+
 App &app()
 {
-    static App *instance = [] {
+    static App *instance = g_app = [] {
         auto *a = new App;
         a->settings = std::make_unique<KremaSettings>();
         a->settings->load();
@@ -118,6 +132,7 @@ App &app()
             QQmlEngine::setObjectOwnership(settings, QQmlEngine::CppOwnership);
             return settings;
         });
+        krema::registerDecorations(settings);
         auto *tracker = a->tracker.get();
         qmlRegisterSingletonType<krema::NotificationTracker>("com.bhyoo.krema", 1, 0, "NotificationTracker", [tracker](QQmlEngine *, QJSEngine *) -> QObject * {
             QQmlEngine::setObjectOwnership(tracker, QQmlEngine::CppOwnership);
@@ -213,9 +228,22 @@ int settingsWindowObjectCount()
     }));
 }
 
-// Item in the open settings dialog whose text is @p text and, when @p signal
-// is given, that exposes it (a sidebar entry's clicked(), a choice card's
-// chosen(), a switch's toggled(), ...). @p extra narrows the match further.
+// Name a settings control goes by: the accessible name or output name it was
+// given apart from its label, else its label.
+QString controlName(const QQuickItem *item)
+{
+    for (const char *property : {"accessibleName", "outputName"}) {
+        if (const QString name = item->property(property).toString(); !name.isEmpty()) {
+            return name;
+        }
+    }
+    return item->property("text").toString();
+}
+
+// Item in the open settings dialog named @p text (see controlName()) and, when
+// @p signal is given, that exposes it (a sidebar entry's clicked(), a choice
+// card's chosen(), a display's activated(), ...). @p extra narrows the match
+// further.
 // Items outside the window's item tree are found through its QObject tree.
 QQuickItem *findInSettings(const QString &text, const char *signal, bool mustBeVisible, const std::function<bool(QQuickItem *)> &extra = {})
 {
@@ -224,7 +252,7 @@ QQuickItem *findInSettings(const QString &text, const char *signal, bool mustBeV
         return nullptr;
     }
     const auto match = [&](QQuickItem *item) {
-        return (!mustBeVisible || item->isVisible()) && item->property("text").toString() == text && (!signal || item->metaObject()->indexOfSignal(signal) >= 0)
+        return (!mustBeVisible || item->isVisible()) && controlName(item) == text && (!signal || item->metaObject()->indexOfSignal(signal) >= 0)
             && (!extra || extra(item));
     };
     if (auto *item = findItem(window->contentItem(), match)) {
@@ -285,9 +313,8 @@ void chooseCard(const QString &text)
     REQUIRE(guard);
 }
 
-// Monitor mode card labels on the "Monitors & Desktops" page
-// (MonitorsPage.qml monitorModeNames), indexed by
-// MultiDockManager::MonitorMode.
+// Accessible names of the monitor mode cards on the "Displays & Desktops" page
+// (MonitorsPage.qml), indexed by MultiDockManager::MonitorMode.
 QString monitorModeCard(MultiDockManager::MonitorMode mode)
 {
     switch (mode) {
@@ -305,7 +332,7 @@ QString monitorModeCard(MultiDockManager::MonitorMode mode)
 
 void showMonitorsPage()
 {
-    showPage(QStringLiteral("Monitors & Desktops"), monitorModeCard(MultiDockManager::PrimaryOnly));
+    showPage(QStringLiteral("Displays & Desktops"), monitorModeCard(MultiDockManager::PrimaryOnly));
 }
 
 void chooseMonitorMode(MultiDockManager::MonitorMode mode)
@@ -313,7 +340,7 @@ void chooseMonitorMode(MultiDockManager::MonitorMode mode)
     chooseCard(monitorModeCard(mode));
 }
 
-// Screen edge zone labels on the "Layout & Position" page (LayoutPage.qml
+// Screen edge zone labels on the "Position" page (LayoutPage.qml
 // edgeNames), indexed by the kcfg Edge enum.
 QString edgeZoneText(int edge)
 {
@@ -321,12 +348,12 @@ QString edgeZoneText(int edge)
     return names.at(edge);
 }
 
-// Picks a screen edge the way a click on the monitor schematic does: the edge
+// Picks a screen edge the way a click on the miniature screen does: the edge
 // zone's clicked() runs its onClicked handler, which writes DockSettings.edge.
 void chooseEdge(int edge)
 {
     auto *zone = findInSettings(edgeZoneText(edge), "clicked()", true, [](QQuickItem *item) {
-        return item->property("edgeIdx").isValid();
+        return item->property("isHorizontalEdge").isValid();
     });
     REQUIRE(zone);
     QPointer<QQuickItem> guard(zone);
@@ -375,17 +402,57 @@ void resetTo(MultiDockManager::MonitorMode mode)
     g_qmlErrors.clear();
 }
 
-void setOutputSelected(const QString &name, bool selected)
+// The check box of output @p name: a display on the stage, or a saved output
+// that is not connected.
+QQuickItem *outputCheckBox(const QString &name)
 {
     QQuickItem *control = nullptr;
     REQUIRE(QTest::qWaitFor(
         [&] {
-            control = findInSettings(name, "toggled()", true);
+            control = findInSettings(name, "activated()", true);
             return control != nullptr;
         },
         kTimeoutMs));
-    REQUIRE(control->setProperty("checked", selected));
-    REQUIRE(QMetaObject::invokeMethod(control, "toggled"));
+    return control;
+}
+
+bool hasVisibleAlert(QAccessibleInterface *iface)
+{
+    if (!iface || !iface->isValid()) {
+        return false;
+    }
+    if (iface->role() == QAccessible::AlertMessage && !iface->state().invisible) {
+        return true;
+    }
+    const int count = iface->childCount();
+    for (int i = 0; i < count; ++i) {
+        if (hasVisibleAlert(iface->child(i))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Waits until the settings window shows an alert message, or none.
+bool waitForAlert(QQuickWindow *dialog, bool shown)
+{
+    return QTest::qWaitFor(
+        [&] {
+            return hasVisibleAlert(QAccessible::queryAccessibleInterface(dialog)) == shown;
+        },
+        kTimeoutMs);
+}
+
+// Turns a display on or off the way a click on its check box on the stage does.
+void setOutputSelected(const QString &name, bool selected)
+{
+    auto *control = outputCheckBox(name);
+    REQUIRE(control->property("checked").toBool() != selected);
+    QPointer<QQuickItem> guard(control);
+    REQUIRE(QMetaObject::invokeMethod(control, "activated"));
+    // The check box survives the docks it adds or removes, and shows the result.
+    REQUIRE(guard);
+    CHECK(control->property("checked").toBool() == selected);
 }
 
 DockShell *shellForOutput(const QString &name)
@@ -497,13 +564,45 @@ TEST_CASE(
         },
         kTimeoutMs));
 
-    // Selecting the fallback's own output adopts the existing shell; adding a
-    // second output must preserve it while the new dock inherits the dialog's
-    // interaction lock.
+    // The selection starts from the display that shows the dock, so nothing
+    // moves.
+    CHECK(app().settings->selectedOutputs() == QStringList{primary});
+    REQUIRE(app().manager->shells().size() == 1);
     QPointer<DockShell> origin = shellForOutput(primary);
     REQUIRE(origin);
+
+    // The last display showing the dock cannot be turned off: the click is
+    // answered with a message that goes away again.
+    CHECK(waitForAlert(dialog, false));
+    auto *lastDisplay = outputCheckBox(primary);
+    REQUIRE(QMetaObject::invokeMethod(lastDisplay, "activated"));
+    CHECK(lastDisplay->property("checked").toBool());
+    CHECK(app().settings->selectedOutputs() == QStringList{primary});
+    REQUIRE(app().manager->shells().size() == 1);
+    REQUIRE(shellForOutput(primary) == origin);
+    CHECK(waitForAlert(dialog, true));
+    CHECK(waitForAlert(dialog, false));
+
+    // With only a disconnected output selected the same dock stays as the
+    // fallback, with a warning, and selecting the fallback's own output adopts
+    // the existing shell.
+    const auto disconnected = QStringLiteral("disconnected-output");
+    app().settings->setSelectedOutputs({disconnected});
+    REQUIRE(app().manager->shells().size() == 1);
+    REQUIRE(shellForOutput(primary) == origin);
+    CHECK(waitForAlert(dialog, true));
     setOutputSelected(primary, true);
     REQUIRE(shellForOutput(primary) == origin);
+    CHECK(app().settings->selectedOutputs() == QStringList{disconnected, primary});
+    CHECK(waitForAlert(dialog, false));
+
+    // The disconnected output can be removed from the selection.
+    REQUIRE(QMetaObject::invokeMethod(outputCheckBox(disconnected), "activated"));
+    CHECK(app().settings->selectedOutputs() == QStringList{primary});
+    REQUIRE(shellForOutput(primary) == origin);
+
+    // Adding a second output must preserve the first dock while the new one
+    // inherits the dialog's interaction lock.
     setOutputSelected(other, true);
     REQUIRE(app().manager->shells().size() == 2);
     QPointer<DockShell> retained = shellForOutput(other);
@@ -756,6 +855,42 @@ TEST_CASE("Settings reopen cleanly after being closed", "[settings][reopen-after
     CHECK(g_qmlErrors.isEmpty());
 }
 
+TEST_CASE("Recent colors survive closing settings", "[settings][recent-colors]")
+{
+    resetTo(MultiDockManager::PrimaryOnly);
+    const auto settingsObject = [] {
+        return qmlContext(settingsWindow())->contextProperty(QStringLiteral("SettingsWindow")).value<QObject *>();
+    };
+    const auto close = [] {
+        closeSettings();
+        REQUIRE(QTest::qWaitFor(
+            [] {
+                return settingsWindowObjectCount() == 0;
+            },
+            kTimeoutMs));
+        // The QML engine goes in a queued call after the window.
+        QTest::qWait(50);
+    };
+
+    openSettingsFrom(app().manager->primaryShell());
+    for (const char *color : {"#000001", "#000002", "#000003", "#000004", "#000005", "#000006", "#000007", "#000003"}) {
+        QMetaObject::invokeMethod(settingsObject(), "rememberColor", Q_ARG(QString, QString::fromLatin1(color)));
+    }
+    close();
+
+    openSettingsFrom(app().manager->primaryShell());
+    // Latest first, no duplicates, at most six.
+    CHECK(settingsObject()->property("recentColors").toStringList()
+          == QStringList{QStringLiteral("#000003"),
+                         QStringLiteral("#000007"),
+                         QStringLiteral("#000006"),
+                         QStringLiteral("#000005"),
+                         QStringLiteral("#000004"),
+                         QStringLiteral("#000002")});
+    close();
+    CHECK(g_qmlErrors.isEmpty());
+}
+
 TEST_CASE("Background style cards report style availability", "[settings][panel-style]")
 {
     resetTo(MultiDockManager::PrimaryOnly);
@@ -764,11 +899,11 @@ TEST_CASE("Background style cards report style availability", "[settings][panel-
     // from.
     showMonitorsPage();
     chooseMonitorMode(MultiDockManager::AllScreens);
-    showPage(QStringLiteral("Panel Style"), QStringLiteral("Panel Inherit"));
+    showPage(QStringLiteral("Look"), QStringLiteral("Match Plasma"));
 
     // QA-06: every style is available on this system, so none of the four
     // style cards is marked unavailable
-    static const QStringList styles{QStringLiteral("Panel Inherit"), QStringLiteral("Transparent"), QStringLiteral("Tinted"), QStringLiteral("Acrylic")};
+    static const QStringList styles{QStringLiteral("Match Plasma"), QStringLiteral("Transparent"), QStringLiteral("Tinted"), QStringLiteral("Acrylic")};
     for (const auto &style : styles) {
         INFO("style " << style.toStdString());
         auto *card = findCard(style);
@@ -791,9 +926,14 @@ TEST_CASE("Rebuilding docks releases every dock surface", "[settings][teardown]"
     REQUIRE(dockRoot);
     REQUIRE(previewController);
     bool previewDestroyedAfterRoot = false;
-    QObject::connect(previewController, &QObject::destroyed, oldShell->view(), [&] {
-        previewDestroyedAfterRoot = dockRoot.isNull();
-    }, Qt::DirectConnection);
+    QObject::connect(
+        previewController,
+        &QObject::destroyed,
+        oldShell->view(),
+        [&] {
+            previewDestroyedAfterRoot = dockRoot.isNull();
+        },
+        Qt::DirectConnection);
     // QA-07: synchronously rebuilding the manager destroys the dock root before
     // its PreviewController and leaves no QML errors behind.
     app().manager.reset();
@@ -858,7 +998,7 @@ TEST_CASE("Control: non-topology settings change from the dialog", "[settings][c
     resetTo(MultiDockManager::PrimaryOnly);
     openSettingsFrom(app().manager->primaryShell());
     QPointer<QQuickWindow> dialog = settingsWindow();
-    showPage(QStringLiteral("Layout & Position"), edgeZoneText(0));
+    showPage(QStringLiteral("Position"), edgeZoneText(0));
 
     // QA-09: changing the edge (Top) is applied without rebuilding the dock
     chooseEdge(0);
@@ -923,7 +1063,7 @@ TEST_CASE("Every settings page loads without QML warnings", "[settings][pages]")
     REQUIRE(loader);
 
     const auto modules = dialog->property("modules").toList();
-    REQUIRE(modules.size() == 10);
+    REQUIRE(modules.size() == 9);
     for (const auto &entry : modules) {
         const QString moduleId = entry.toMap().value(QStringLiteral("moduleId")).toString();
         INFO("module " << moduleId.toStdString());
@@ -941,8 +1081,80 @@ TEST_CASE("Every settings page loads without QML warnings", "[settings][pages]")
             g_settingsQmlWarnings.clear();
         }
     }
+
+    // The former "About KDE" page is part of About.
+    QMetaObject::invokeMethod(dialog, "openModule", Q_ARG(QVariant, QStringLiteral("icons")));
+    QMetaObject::invokeMethod(dialog, "openModule", Q_ARG(QVariant, QStringLiteral("aboutkde")));
+    CHECK(dialog->property("currentModule").toString() == QLatin1String("about"));
+
     closeSettings();
     CHECK(g_settingsQmlWarnings.isEmpty());
+}
+
+TEST_CASE("Opening settings and visiting every page reads the wallpaper file once", "[settings][wallpaper]")
+{
+    resetTo(MultiDockManager::PrimaryOnly);
+
+    // Larger than any stage and than the size Settings keeps.
+    QTemporaryDir directory;
+    REQUIRE(directory.isValid());
+    const QString path = directory.filePath(QStringLiteral("a wall%20paper #1.png"));
+    QImage picture(4000, 2500, QImage::Format_RGB32);
+    picture.fill(Qt::darkCyan);
+    REQUIRE(picture.save(path));
+
+    KConfig plasma(QStringLiteral("plasma-org.kde.plasma.desktop-appletsrc"), KConfig::NoGlobals);
+    auto containment = plasma.group(QStringLiteral("Containments")).group(QStringLiteral("1"));
+    containment.writeEntry("plugin", "org.kde.plasma.folder");
+    containment.writeEntry("lastScreen", 0);
+    containment.writeEntry("wallpaperplugin", "org.kde.image");
+    containment.group(QStringLiteral("Wallpaper"))
+        .group(QStringLiteral("org.kde.image"))
+        .group(QStringLiteral("General"))
+        .writeEntry("Image", QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded));
+    REQUIRE(plasma.sync());
+    const auto restore = qScopeGuard([&] {
+        plasma.deleteGroup(QStringLiteral("Containments"));
+        plasma.sync();
+    });
+
+    const int watcher = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    REQUIRE(watcher >= 0);
+    const auto closeWatcher = qScopeGuard([watcher] {
+        close(watcher);
+    });
+    // With the closes in between: the kernel merges equal events in a row.
+    REQUIRE(inotify_add_watch(watcher, QFile::encodeName(path).constData(), IN_OPEN | IN_CLOSE) >= 0);
+
+    openSettingsFrom(app().manager->primaryShell());
+    QPointer<QQuickWindow> dialog = settingsWindow();
+    REQUIRE(dialog);
+
+    const auto wallpaperShown = [&dialog] {
+        return findItem(dialog->contentItem(),
+                        [](QQuickItem *item) {
+                            return item->isVisible() && item->property("source").toUrl().toString().contains(QLatin1String("wall"))
+                                && item->property("status").toInt() == 1 /* Image.Ready */;
+                        })
+            != nullptr;
+    };
+    for (const char *moduleId : {"icons", "layout", "panelstyle", "shadow", "animations", "behavior", "monitors", "preview"}) {
+        CAPTURE(moduleId);
+        QMetaObject::invokeMethod(dialog, "openModule", Q_ARG(QVariant, QString::fromLatin1(moduleId)));
+        CHECK(QTest::qWaitFor(wallpaperShown, kTimeoutMs));
+        QTest::qWait(300);
+    }
+    // Neither a resize nor another stage size decodes it again.
+    dialog->resize(dialog->size() + QSize(300, 200));
+    QTest::qWait(500);
+    closeSettings();
+
+    // Events of a watched file carry no name, so all have the same size.
+    int opened = 0;
+    for (inotify_event event; read(watcher, &event, sizeof(event)) == sizeof(event);) {
+        opened += (event.mask & IN_OPEN) != 0;
+    }
+    CHECK(opened == 1);
 }
 
 namespace
@@ -982,7 +1194,9 @@ bool settingsShowsAccessible(QQuickWindow *dialog, const QString &name)
 // window() before ~QQuick3DViewport(), scheduling evaluateEol() on the GUI
 // thread and freeing backend material/root nodes while QSGRenderThread still
 // renders the sub-scenegraph. Under MALLOC_PERTURB_=85 this crashes
-// deterministically unless the 3D scene stays window-bound until close.
+// deterministically unless the 3D scene stays window-bound until close: it is
+// mounted on the Light & Shadow page, also while the shadow is off, and parked
+// in the window while another page is shown.
 TEST_CASE("Shadow 3D stage survives page switches, shadow toggles, and window reopens", "[settings][shadow][lifecycle]")
 {
     resetTo(MultiDockManager::PrimaryOnly);
@@ -1010,29 +1224,41 @@ TEST_CASE("Shadow 3D stage survives page switches, shadow toggles, and window re
 
     QMetaObject::invokeMethod(dialog, "openModule", Q_ARG(QVariant, QStringLiteral("shadow")));
     waitPageReady();
-    // ShadowPage also has a collapsed "Advanced settings" Panel elevation
-    // slider (invisible while shadow is off); neither stage handle may be
-    // shown, and the 3D-only Light position handle must not exist at all.
+    // The scene is there with its lamp unlit: the lamp is a button and the
+    // light's handles are gone.
+    REQUIRE(QTest::qWaitFor(
+        [&dialog] {
+            return settingsShowsAccessible(dialog, QStringLiteral("Turn on the light"));
+        },
+        kTimeoutMs));
+    const QPointer<QQuickItem> scene = findItem(dialog->contentItem(), [](QQuickItem *item) {
+        return item->property("parked").isValid();
+    });
+    REQUIRE(scene);
+    CHECK_FALSE(scene->property("parked").toBool());
     CHECK_FALSE(settingsExposesAccessible(dialog, QStringLiteral("Light position")));
     CHECK_FALSE(settingsShowsAccessible(dialog, QStringLiteral("Panel elevation")));
 
     app().settings->setShadowEnabled(true);
     REQUIRE(QTest::qWaitFor(
         [&dialog] {
-            return settingsShowsAccessible(dialog, QStringLiteral("Light position"))
-                && settingsShowsAccessible(dialog, QStringLiteral("Panel elevation"));
+            return settingsShowsAccessible(dialog, QStringLiteral("Light position")) && settingsShowsAccessible(dialog, QStringLiteral("Panel elevation"));
         },
         kTimeoutMs));
+    CHECK_FALSE(settingsExposesAccessible(dialog, QStringLiteral("Turn on the light")));
     QTest::qWait(80);
 
     for (int i = 0; i < 12; ++i) {
-        // Unload via stageLoader while staying on the Shadow page.
+        // Turning the shadow off keeps the scene mounted.
         app().settings->setShadowEnabled(false);
         QTest::qWait(45);
+        REQUIRE(scene);
+        CHECK_FALSE(scene->property("parked").toBool());
+        CHECK(settingsShowsAccessible(dialog, QStringLiteral("Turn on the light")));
         CHECK_FALSE(settingsExposesAccessible(dialog, QStringLiteral("Light position")));
         CHECK_FALSE(settingsShowsAccessible(dialog, QStringLiteral("Panel elevation")));
 
-        // Reload stageLoader, then unload ShadowPage via contentLoader.
+        // Light the lamp again, then unload ShadowPage via contentLoader.
         app().settings->setShadowEnabled(true);
         REQUIRE(QTest::qWaitFor(
             [&dialog] {
@@ -1044,6 +1270,11 @@ TEST_CASE("Shadow 3D stage survives page switches, shadow toggles, and window re
         QMetaObject::invokeMethod(dialog, "openModule", Q_ARG(QVariant, QStringLiteral("layout")));
         waitPageReady();
         QTest::qWait(45);
+        // The page is gone; its scene is parked, never leaving the window.
+        REQUIRE(scene);
+        CHECK(scene->property("parked").toBool());
+        CHECK_FALSE(scene->isVisible());
+        CHECK(scene->window() == dialog);
         CHECK_FALSE(settingsExposesAccessible(dialog, QStringLiteral("Light position")));
         CHECK_FALSE(settingsExposesAccessible(dialog, QStringLiteral("Panel elevation")));
 
@@ -1051,10 +1282,12 @@ TEST_CASE("Shadow 3D stage survives page switches, shadow toggles, and window re
         waitPageReady();
         REQUIRE(QTest::qWaitFor(
             [&dialog] {
-            return settingsShowsAccessible(dialog, QStringLiteral("Light position"))
-                && settingsShowsAccessible(dialog, QStringLiteral("Panel elevation"));
+                return settingsShowsAccessible(dialog, QStringLiteral("Light position")) && settingsShowsAccessible(dialog, QStringLiteral("Panel elevation"));
             },
             kTimeoutMs));
+        // The very same scene is mounted again.
+        REQUIRE(scene);
+        CHECK_FALSE(scene->property("parked").toBool());
         QTest::qWait(45);
     }
 
@@ -1094,7 +1327,6 @@ TEST_CASE("Shadow 3D stage survives page switches, shadow toggles, and window re
     CHECK(g_qmlErrors.isEmpty());
 }
 
-
 // The settings miniatures lay out Parabolic zoom with the dock's own
 // computeDockZoom, which splits the growth between both ends: with the
 // pointer in the middle of the row the panel background stays put. Pinning
@@ -1109,7 +1341,9 @@ TEST_CASE("Parabolic zoom in a settings preview keeps the panel still under a mo
     REQUIRE(dialog);
     auto *loader = dialog->findChild<QQuickItem *>(QStringLiteral("settingsPageLoader"));
     REQUIRE(loader);
-    QMetaObject::invokeMethod(dialog, "openModule", Q_ARG(QVariant, QStringLiteral("icons")));
+    // The dock on the Window Previews stage follows the pointer; the one on
+    // Size & Zoom holds a pose.
+    QMetaObject::invokeMethod(dialog, "openModule", Q_ARG(QVariant, QStringLiteral("preview")));
     REQUIRE(QTest::qWaitFor(
         [loader] {
             return loader->property("status").toInt() == 1 /* Loader.Ready */ && loader->property("item").value<QQuickItem *>();
@@ -1117,15 +1351,15 @@ TEST_CASE("Parabolic zoom in a settings preview keeps the panel still under a mo
         kTimeoutMs));
     QTest::qWait(300);
 
-    // The page's hero miniature: the largest visible MiniDock in the page's
-    // visual tree.
+    // The stage's miniature: the largest visible MiniDock in the page's
+    // visual tree that zooms. The one on the "Background players" card does not.
     QQuickItem *dock = nullptr;
     QList<QQuickItem *> items{loader->property("item").value<QQuickItem *>()};
     for (qsizetype i = 0; i < items.size(); ++i) {
         auto *item = items.at(i);
         items.append(item->childItems());
         if (item->metaObject()->indexOfProperty("panelItem") >= 0 && item->metaObject()->indexOfProperty("restStart") >= 0 && item->isVisible()
-            && (!dock || item->width() * item->height() > dock->width() * dock->height())) {
+            && item->property("maxZoomFactor").toReal() > 1.0 && (!dock || item->width() * item->height() > dock->width() * dock->height())) {
             dock = item;
         }
     }
@@ -1143,9 +1377,12 @@ TEST_CASE("Parabolic zoom in a settings preview keeps the panel still under a mo
     const int to = qRound(centre.x() + pitch / 2);
     const int y = qRound(centre.y());
     QTest::mouseMove(dialog, QPoint(from, y));
+    // The zoom glides from the posed icon to the pointer first.
+    const qreal pointer = dock->mapFromScene(QPointF(from, y)).x() - dock->property("restStart").toReal();
     REQUIRE(QTest::qWaitFor(
-        [dock] {
-            return dock->property("hovered").toBool() && dock->property("zoomAmount").toReal() == 1.0;
+        [dock, pointer] {
+            return dock->property("hovered").toBool() && dock->property("zoomAmount").toReal() == 1.0
+                && qAbs(dock->property("cursor").toReal() - pointer) < 0.01;
         },
         kTimeoutMs));
     // Engaged: the background grew around the zoomed icons.
@@ -1162,6 +1399,360 @@ TEST_CASE("Parabolic zoom in a settings preview keeps the panel still under a mo
     }
     INFO("panel left edge moved by " << maxLeft - minLeft << " px over a " << pitch << " px sweep");
     CHECK(maxLeft - minLeft < 0.5);
+    closeSettings();
+}
+
+// The largest visible MiniDock of the open settings page (its hero preview).
+static QQuickItem *findPreviewDock()
+{
+    QQuickItem *dock = nullptr;
+    auto *dialog = settingsWindow();
+    QList<QQuickItem *> items{dialog ? dialog->contentItem() : nullptr};
+    for (qsizetype i = 0; i < items.size(); ++i) {
+        auto *item = items.at(i);
+        if (!item) {
+            continue;
+        }
+        items.append(item->childItems());
+        if (item->metaObject()->indexOfProperty("panelItem") >= 0 && item->metaObject()->indexOfProperty("restStart") >= 0 && item->isVisible()
+            && (!dock || item->width() * item->height() > dock->width() * dock->height())) {
+            dock = item;
+        }
+    }
+    return dock;
+}
+
+// The border color the hero preview draws.
+static QColor previewBorderColor()
+{
+    auto *panel = findItem(findPreviewDock(), [](QQuickItem *item) {
+        return item->metaObject()->indexOfProperty("fillColor") >= 0;
+    });
+    return panel ? panel->property("borderColor").value<QColor>() : QColor();
+}
+
+TEST_CASE("Panel colors follow the accent color once it is saved", "[settings][border]")
+{
+    resetTo(MultiDockManager::PrimaryOnly);
+    app().settings->setBorderEnabled(true);
+    app().settings->setBorderColorSource(1);
+    app().settings->setUseAccentColor(true);
+    openSettingsFrom(app().manager->primaryShell());
+    showPage(QStringLiteral("Look"), QStringLiteral("Match Plasma"));
+    const auto *view = app().manager->primaryShell()->view();
+
+    KConfig globals(QStringLiteral("kdeglobals"));
+    KConfigGroup selection = globals.group(QStringLiteral("Colors:Selection"));
+    // Set up by main(); the user's color scheme must stay untouched.
+    REQUIRE(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation).startsWith(QDir::tempPath()));
+    const bool hadEntry = selection.hasKey("BackgroundNormal");
+    const QString previousEntry = selection.readEntry("BackgroundNormal", QString());
+    const auto restore = qScopeGuard([&] {
+        if (hadEntry) {
+            selection.writeEntry("BackgroundNormal", previousEntry, KConfig::Notify);
+        } else {
+            selection.deleteEntry("BackgroundNormal", KConfig::Notify);
+        }
+        globals.sync();
+        app().settings->setUseAccentColor(false);
+        app().settings->setBorderEnabled(false);
+    });
+
+    // Only the config changes: no palette event, as when that event arrived
+    // before kdeglobals was written.
+    for (const QColor accent : {QColor(162, 29, 29), QColor(28, 141, 29)}) {
+        INFO("accent " << accent.name().toStdString());
+        selection.writeEntry("BackgroundNormal", accent, KConfig::Notify);
+        REQUIRE(globals.sync());
+
+        const auto dockFollows = [&] {
+            const auto background = view->property("backgroundColor").value<QColor>();
+            return view->rootObject() && view->borderColor() == accent && background.rgb() == accent.rgb();
+        };
+        CHECK(QTest::qWaitFor(dockFollows, kTimeoutMs));
+        auto *dockPanel = findItem(view->rootObject(), [](QQuickItem *item) {
+            return item->metaObject()->indexOfProperty("fillColor") >= 0;
+        });
+        REQUIRE(dockPanel);
+        CHECK(QTest::qWaitFor(
+            [&] {
+                return dockPanel->property("borderColor").value<QColor>() == accent && previewBorderColor() == accent;
+            },
+            kTimeoutMs));
+    }
+
+    closeSettings();
+    CHECK(g_qmlErrors.isEmpty());
+}
+
+// The panel keeps its place when only its border changes, but the blur behind
+// it must not reach under the border.
+TEST_CASE("A border change at rest renews the blur region", "[settings][border]")
+{
+    resetTo(MultiDockManager::PrimaryOnly);
+    auto *settings = app().settings.get();
+    const auto restore = qScopeGuard([settings, width = settings->borderWidth()] {
+        settings->setBorderWidth(width);
+        settings->setBorderEnabled(false);
+    });
+    settings->setBorderEnabled(true);
+    settings->setBorderWidth(1);
+    QTest::qWait(500);
+    QSignalSpy applied(app().manager->primaryShell()->view(), &krema::DockView::backgroundStyleTypeChanged);
+    settings->setBorderWidth(6);
+    CHECK(QTest::qWaitFor(
+        [&] {
+            return !applied.isEmpty();
+        },
+        kTimeoutMs));
+    QTest::qWait(200);
+    applied.clear();
+    settings->setBorderEnabled(false);
+    CHECK(QTest::qWaitFor(
+        [&] {
+            return !applied.isEmpty();
+        },
+        kTimeoutMs));
+}
+
+TEST_CASE("The preview falls back like the dock for an invalid border color", "[settings][border]")
+{
+    resetTo(MultiDockManager::PrimaryOnly);
+    const QString defaultColor = app().settings->borderColor();
+    app().settings->setBorderEnabled(true);
+    app().settings->setBorderColorSource(2);
+    openSettingsFrom(app().manager->primaryShell());
+    showPage(QStringLiteral("Look"), QStringLiteral("Match Plasma"));
+    const auto *view = app().manager->primaryShell()->view();
+
+    for (const auto &value : {QStringLiteral("#40ff8000"), QStringLiteral("not a color"), QString()}) {
+        INFO("BorderColor=" << value.toStdString());
+        app().settings->setBorderColor(value);
+        CHECK(view->borderColor().isValid());
+        CHECK(previewBorderColor() == view->borderColor());
+    }
+
+    app().settings->setBorderColor(defaultColor);
+    app().settings->setBorderColorSource(1);
+    app().settings->setBorderEnabled(false);
+    closeSettings();
+    CHECK(g_qmlErrors.isEmpty());
+}
+
+// The narrowest and widest spread at the smallest and highest zoom: the
+// pictures fit their tiles, the hero dock and its handles fit the stage, the
+// handles touch the dock as it is drawn and none covers another.
+TEST_CASE("Size & Zoom pictures stay whole and their handles apart at the extremes", "[settings][preview-zoom]")
+{
+    auto *settings = app().settings.get();
+    const auto restore = qScopeGuard([settings,
+                                      size = settings->iconSize(),
+                                      spacing = settings->iconSpacing(),
+                                      zoom = settings->maxZoomFactor(),
+                                      style = settings->zoomStyle(),
+                                      spread = settings->zoomSpreadFactor(),
+                                      edge = settings->edge()] {
+        settings->setIconSize(size);
+        settings->setIconSpacing(spacing);
+        settings->setMaxZoomFactor(zoom);
+        settings->setZoomStyle(style);
+        settings->setZoomSpreadFactor(spread);
+        settings->setEdge(edge);
+    });
+
+    resetTo(MultiDockManager::PrimaryOnly);
+    openSettingsFrom(app().manager->primaryShell());
+    QPointer<QQuickWindow> dialog = settingsWindow();
+    REQUIRE(dialog);
+    auto *loader = dialog->findChild<QQuickItem *>(QStringLiteral("settingsPageLoader"));
+    REQUIRE(loader);
+    QMetaObject::invokeMethod(dialog, "openModule", Q_ARG(QVariant, QStringLiteral("icons")));
+    REQUIRE(QTest::qWaitFor(
+        [loader] {
+            return loader->property("status").toInt() == 1 /* Loader.Ready */ && loader->property("item").value<QQuickItem *>();
+        },
+        kTimeoutMs));
+    settings->setZoomStyle(0);
+
+    const auto sceneRect = [](const QQuickItem *item) {
+        return item->mapRectToScene(QRectF(0, 0, item->width(), item->height()));
+    };
+    for (int edge : {0, 1, 2, 3}) {
+        for (const auto &[zoom, spread] : {std::pair{1.05, 0.6}, std::pair{8.0, 0.6}, std::pair{8.0, 2.4}}) {
+            for (const auto &[iconSize, spacing] : {std::pair{24, 0}, std::pair{24, 64}, std::pair{96, 0}, std::pair{96, 64}}) {
+                settings->setEdge(edge);
+                settings->setMaxZoomFactor(zoom);
+                settings->setZoomSpreadFactor(spread);
+                settings->setIconSize(iconSize);
+                settings->setIconSpacing(spacing);
+                QTest::qWait(500);
+                CAPTURE(edge, zoom, spread, iconSize, spacing);
+
+                auto *page = loader->property("item").value<QQuickItem *>();
+                auto *stage = page->property("stageItem").value<QQuickItem *>();
+                REQUIRE(stage);
+                int tiles = 0;
+                QQuickItem *hero = nullptr;
+                QHash<QString, QQuickItem *> handles;
+                QList<QQuickItem *> items{page};
+                for (qsizetype i = 0; i < items.size(); ++i) {
+                    auto *item = items.at(i);
+                    items.append(item->childItems());
+                    if (item->metaObject()->indexOfProperty("centerX") >= 0) {
+                        handles.insert(item->property("settingName").toString(), item);
+                    }
+                    if (item->metaObject()->indexOfProperty("zoomSpreadFactor") < 0 || item->metaObject()->indexOfProperty("panelItem") < 0) {
+                        continue;
+                    }
+                    if (!std::isnan(item->property("playedSlot").toReal())) {
+                        continue; // plays on a zoom animation tile, which is no card tile
+                    }
+                    // The stage, or the card tile that clips the miniature.
+                    const bool onStage = stage->isAncestorOf(item);
+                    auto *frame = onStage ? stage : item->parentItem();
+                    while (frame && !onStage && frame->metaObject()->indexOfProperty("measureTarget") < 0) {
+                        frame = frame->parentItem();
+                    }
+                    REQUIRE(frame);
+                    if (onStage) {
+                        hero = item;
+                    } else {
+                        ++tiles;
+                    }
+                    for (const char *part : {"panelItem", "focusIcon"}) {
+                        CAPTURE(onStage, part);
+                        auto *drawn = item->property(part).value<QQuickItem *>();
+                        REQUIRE(drawn);
+                        CHECK(sceneRect(frame).adjusted(-0.5, -0.5, 0.5, 0.5).contains(sceneRect(drawn)));
+                    }
+                }
+                CHECK(tiles == 2);
+                REQUIRE(hero);
+
+                const auto centreOf = [&](const char *name) {
+                    auto *handle = handles.value(QString::fromLatin1(name));
+                    REQUIRE(handle);
+                    return handle->parentItem()->mapToScene(QPointF(handle->property("centerX").toReal(), handle->property("centerY").toReal()));
+                };
+                const auto panel = sceneRect(hero->property("panelItem").value<QQuickItem *>());
+                const auto icon = sceneRect(hero->property("focusIcon").value<QQuickItem *>());
+                const auto corner = centreOf("Icon size");
+                const auto crown = centreOf("Zoom factor");
+                const QPointF centres[] = {corner, crown, centreOf("Icon spacing"), centreOf("Zoom spread")};
+                for (std::size_t i = 0; i < std::size(centres); ++i) {
+                    CHECK(sceneRect(stage).contains(centres[i]));
+                    for (std::size_t j = 0; j < i; ++j) {
+                        CAPTURE(i, j);
+                        const QPointF apart = centres[i] - centres[j];
+                        CHECK(std::max(std::abs(apart.x()), std::abs(apart.y())) > 32);
+                    }
+                }
+                if (edge < 2) {
+                    CHECK(std::abs(corner.x() - panel.right()) < 0.5);
+                    CHECK(std::abs(crown.x() - icon.center().x()) < 0.5);
+                } else {
+                    CHECK(std::abs(corner.y() - panel.top()) < 0.5);
+                    CHECK(std::abs(crown.y() - icon.center().y()) < 0.5);
+                }
+            }
+        }
+    }
+    closeSettings();
+}
+
+// A screen may have an icon size and zoom of its own: its dock is drawn,
+// reserved and hovered by them, and Settings offers the spread while only that
+// screen zooms.
+TEST_CASE("Per-screen icon size and zoom apply to the whole dock and to Settings", "[settings][per-screen]")
+{
+    auto *settings = app().settings.get();
+    const auto zoom = settings->maxZoomFactor();
+    settings->setMaxZoomFactor(1.0);
+    resetTo(MultiDockManager::PrimaryOnly);
+    QPointer<DockShell> shell = app().manager->primaryShell();
+    REQUIRE(shell);
+    QPointer<krema::ScreenSettings> screen = shell->findChild<krema::ScreenSettings *>();
+    REQUIRE(screen);
+    const auto restore = qScopeGuard([&] {
+        if (screen) {
+            screen->clearOverrides();
+        }
+        settings->setMaxZoomFactor(zoom);
+    });
+
+    auto *view = shell->view();
+    const int globalDepth = view->height();
+    screen->setIconSize(96);
+    screen->setMaxZoomFactor(4.0);
+    CHECK(view->iconSize() == 96);
+    CHECK(view->maxZoomFactor() == 4.0);
+    CHECK(view->height() > globalDepth + 288);
+
+    openSettingsFrom(shell);
+    QPointer<QQuickWindow> dialog = settingsWindow();
+    REQUIRE(dialog);
+    auto *loader = dialog->findChild<QQuickItem *>(QStringLiteral("settingsPageLoader"));
+    REQUIRE(loader);
+    QMetaObject::invokeMethod(dialog, "openModule", Q_ARG(QVariant, QStringLiteral("icons")));
+    REQUIRE(QTest::qWaitFor(
+        [loader, name = view->screen()->name()] {
+            auto *page = loader->property("item").value<QQuickItem *>();
+            return page && page->property("zoomEnabled").toBool() && page->property("zoomNote").toString().contains(name);
+        },
+        kTimeoutMs));
+
+    // The Settings window itself is an item of the dock by now.
+    const auto drawnSizes = [view] {
+        QList<int> sizes;
+        QList<QQuickItem *> items{view->rootObject()};
+        for (qsizetype i = 0; i < items.size(); ++i) {
+            items.append(items.at(i)->childItems());
+            if (items.at(i)->metaObject()->indexOfProperty("zoomScale") >= 0) {
+                sizes.append(items.at(i)->property("iconSize").toInt());
+            }
+        }
+        return sizes;
+    };
+    REQUIRE(QTest::qWaitFor(
+        [&] {
+            return !drawnSizes().isEmpty();
+        },
+        kTimeoutMs));
+    CHECK(drawnSizes().count(96) == drawnSizes().size());
+
+    // The curve of that screen shares the stage with the handles of a dock that
+    // does not zoom, also in the smallest window.
+    const auto edge = settings->edge();
+    const auto spread = settings->zoomSpreadFactor();
+    const auto restoreShape = qScopeGuard([settings, edge, spread] {
+        settings->setEdge(edge);
+        settings->setZoomSpreadFactor(spread);
+    });
+    dialog->resize(dialog->minimumSize());
+    for (int side : {0, 1, 2, 3}) {
+        for (double width : {0.6, 2.4}) {
+            settings->setEdge(side);
+            settings->setZoomSpreadFactor(width);
+            QTest::qWait(500);
+            QList<QPointF> centres;
+            QList<QQuickItem *> parts{loader->property("item").value<QQuickItem *>()};
+            for (qsizetype i = 0; i < parts.size(); ++i) {
+                parts.append(parts.at(i)->childItems());
+                if (parts.at(i)->isVisible() && parts.at(i)->metaObject()->indexOfProperty("centerX") >= 0) {
+                    centres.append(
+                        parts.at(i)->parentItem()->mapToScene(QPointF(parts.at(i)->property("centerX").toReal(), parts.at(i)->property("centerY").toReal())));
+                }
+            }
+            REQUIRE(centres.size() == 4);
+            for (qsizetype i = 0; i < centres.size(); ++i) {
+                for (qsizetype j = 0; j < i; ++j) {
+                    CAPTURE(side, width, i, j);
+                    const QPointF apart = centres.at(i) - centres.at(j);
+                    CHECK(std::max(std::abs(apart.x()), std::abs(apart.y())) > 32);
+                }
+            }
+        }
+    }
     closeSettings();
 }
 
@@ -1227,7 +1818,7 @@ TEST_CASE("Shutting down right after reopening settings", "[settings][shutdown-a
     checkSettingsTornDown(reopened);
 }
 
-TEST_CASE("Dock-wide actions are only available from empty dock space", "[context-menu]")
+TEST_CASE("App menus offer Settings but no other dock-wide action", "[context-menu]")
 {
     resetTo(MultiDockManager::PrimaryOnly);
     QTemporaryDir directory;
@@ -1287,12 +1878,15 @@ TEST_CASE("Dock-wide actions are only available from empty dock space", "[contex
     QTest::mouseClick(view, Qt::RightButton, Qt::NoModifier, item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint());
     CHECK(labels.contains(QStringLiteral("Unpin from Dock")));
     // Fork deviation from upstream's menu split: the application menu
-    // keeps About Krema, Quit, and Settings... above its close actions,
-    // while the empty-area dock menu offers the same entries as upstream.
+    // keeps About Krema, Quit, and Krema Settings... above its close
+    // actions (Close stays last), while the empty-area dock menu offers
+    // the same entries as upstream.
     CHECK(labels.contains(QStringLiteral("Quit")));
     CHECK_FALSE(labels.contains(QStringLiteral("Quit Krema")));
-    CHECK(labels.contains(QStringLiteral("Settings...")));
+    CHECK(labels.contains(QStringLiteral("Krema Settings...")));
     CHECK(labels.contains(QStringLiteral("About Krema")));
+    // Not a running window, so no Close action: Settings ends the menu.
+    CHECK(labels.constLast() == QStringLiteral("Krema Settings..."));
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 
     auto *panel = findItem(view->contentItem(), [](QQuickItem *candidate) {
@@ -1332,8 +1926,106 @@ TEST_CASE("An idle empty dock receives compositor keyboard focus", "[context-men
     QTest::keyClick(view, Qt::Key_Escape);
 }
 
+TEST_CASE("Settings choice cards support keyboard navigation, Escape clears the search first, and search suppresses its Ctrl+F tooltip", "[settings][keyboard]")
+{
+    resetTo(MultiDockManager::PrimaryOnly);
+    const int oldSingleClick = app().settings->singleWindowClickAction();
+    const auto restore = qScopeGuard([&] {
+        app().settings->setSingleWindowClickAction(oldSingleClick);
+        if (auto *win = settingsWindow()) {
+            win->close();
+            (void)QTest::qWaitFor(
+                [] {
+                    return settingsWindow() == nullptr;
+                },
+                kTimeoutMs);
+        }
+    });
+
+    app().settings->setSingleWindowClickAction(0);
+    openSettingsFrom(app().manager->primaryShell());
+    auto *window = settingsWindow();
+    REQUIRE(window);
+    REQUIRE(QTest::qWaitForWindowExposed(window));
+
+    // U1: SearchField suppresses ActionTextField's floating "Ctrl+F" tooltip
+    // when hovered while preserving Ctrl+F focus.
+    auto *searchField = findItem(window->contentItem(), [](QQuickItem *item) {
+        return item->objectName() == QLatin1String("settingsSearchField");
+    });
+    REQUIRE(searchField);
+    window->requestActivate();
+    REQUIRE(QTest::qWaitForWindowActive(window, kTimeoutMs));
+    const QPointF searchCenter = searchField->mapToScene(QPointF(searchField->width() / 2.0, searchField->height() / 2.0));
+    QTest::mouseMove(window, searchCenter.toPoint());
+    QTest::qWait(800);
+    for (QObject *child : searchField->findChildren<QObject *>()) {
+        if (child->metaObject()->indexOfProperty("visible") >= 0 && QString::fromLatin1(child->metaObject()->className()).contains(QLatin1String("ToolTip"))) {
+            CHECK_FALSE(child->property("visible").toBool());
+        }
+    }
+    QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+    REQUIRE(QTest::qWaitFor(
+        [&] {
+            return searchField->hasActiveFocus();
+        },
+        kTimeoutMs));
+
+    // B1: drive the single window click action on Behavior with the keyboard.
+    showPage(QStringLiteral("Behavior"), QStringLiteral("Activate window"));
+    auto *activateCard = findCard(QStringLiteral("Activate window"));
+    REQUIRE(activateCard);
+    // The first of two cards with this name; the other one is for groups.
+    auto *minimizeCard = findCard(QStringLiteral("Minimize active window"));
+    REQUIRE(minimizeCard);
+    activateCard->forceActiveFocus(Qt::TabFocusReason);
+    REQUIRE(activateCard->hasActiveFocus());
+
+    // Right moves to "Minimize active window" (value 1) without choosing it.
+    QTest::keyClick(window, Qt::Key_Right);
+    CHECK(minimizeCard->hasActiveFocus());
+    CHECK(app().settings->singleWindowClickAction() == 0);
+    // Return chooses it and keeps Settings open.
+    QTest::keyClick(window, Qt::Key_Return);
+    CHECK(app().settings->singleWindowClickAction() == 1);
+    CHECK(minimizeCard->property("checked").toBool());
+    CHECK(settingsWindow() == window);
+
+    // Moving back leaves the setting alone.
+    QTest::keyClick(window, Qt::Key_Left);
+    CHECK(activateCard->hasActiveFocus());
+    CHECK(app().settings->singleWindowClickAction() == 1);
+
+    // Escape with a search text only clears it: neither the window nor the
+    // setting goes away with it.
+    QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+    REQUIRE(QTest::qWaitFor(
+        [&] {
+            return searchField->hasActiveFocus();
+        },
+        kTimeoutMs));
+    QTest::keyClick(window, 'z');
+    REQUIRE(QTest::qWaitFor(
+        [&] {
+            return searchField->property("text").toString() == QLatin1String("z");
+        },
+        kTimeoutMs));
+    QTest::keyClick(window, Qt::Key_Escape);
+    REQUIRE(QTest::qWaitFor(
+        [&] {
+            return searchField->property("text").toString().isEmpty();
+        },
+        kTimeoutMs));
+    QCoreApplication::processEvents();
+    CHECK(settingsWindow() == window);
+    CHECK(app().settings->singleWindowClickAction() == 1);
+    CHECK(g_settingsQmlWarnings.isEmpty());
+}
+
 int main(int argc, char *argv[])
 {
+    krema::test::requireIsolatedSession();
+
     QApplication application(argc, argv);
     if (QQuickStyle::name().isEmpty()) {
         QQuickStyle::setStyle(QStringLiteral("org.kde.desktop"));
@@ -1346,5 +2038,9 @@ int main(int argc, char *argv[])
     qputenv("QT_WAYLAND_SHELL_INTEGRATION", "layer-shell");
     g_previousHandler = qInstallMessageHandler(messageHandler);
 
-    return Catch::Session().run(argc, argv);
+    const int result = Catch::Session().run(argc, argv);
+    // As in ~Application(): the docks go before QApplication, whose thread pool
+    // their image loading threads still use.
+    delete g_app;
+    return result;
 }

@@ -10,10 +10,15 @@
 - vis-keyboard-lock: Keyboard navigation prevents auto-hide
 - vis-screen-edge-trigger: Mouse at screen edge triggers dock show, also past an always-visible panel on the same edge (Reveal trigger: Screen edge or Dock position)
 - vis-show-desktop: Show Desktop (Meta+D) hides app windows but not the dock
+- vis-attention-reveal: An app demanding attention reveals the hidden dock without taking focus
 
 ## Affected Files
 - src/shell/dockvisibilitycontroller.h
 - src/shell/dockvisibilitycontroller.cpp
+- src/shell/attentionreveal.h
+- src/shell/attentionreveal.cpp
+- src/models/attentiontracker.h
+- src/models/attentiontracker.cpp
 - src/platform/waylanddockplatform.h
 - src/platform/waylanddockplatform.cpp
 - src/platform/kwinpanelwatcher.h
@@ -122,7 +127,7 @@ geometry in all states; screenshot when capture is available.
 8. Interrupt one hide/reveal transition by moving the window back across the dock area; verify the final state follows the current overlap, not the stale transition target
 
 **Expected:**
-- Dock hides when ANY window overlaps its area, with the normal movement animation rather than only a visibility-state change
+- Dock hides when ANY window overlaps its area and stays hidden on every screen edge, with the normal movement animation rather than only a visibility-state change
 - Dock shows when no windows overlap, animating back to its displayed resting edge distance
 - The native surface remains large enough during the transition; the dock and any open preview remain drawable and input-stable
 - An interrupted transition settles at the current overlap state without a stale offset
@@ -131,6 +136,9 @@ geometry in all states; screenshot when capture is available.
 frame/displayed-edge samples, and input/preview behavior during movement
 
 **Automated:** tests/appium/test_07_visibility.py::test_vis004_dodge_windows_hides_while_a_window_overlaps_the_dock, tests/appium/test_07_visibility.py::test_vis004_dodge_windows_hides_for_an_inactive_overlapping_window
+and `test_vis004_dodge_windows_keeps_a_vertical_dock_hidden` (left and right edges)
+and `tests/kwin/test_panel_margin.cpp` `[dodge]` (interrupted slide
+and a window that only touches the dock on any side, four edges)
 cover the virtual-session window-overlap hide/show checks; they do not cover
 the genuine Plasma panel visibility, resize, or interrupted-transition cases
 listed in SET-021 and VIS-010.
@@ -203,7 +211,7 @@ listed in SET-021 and VIS-010.
 ## TC VIS-008: Explicit previews release visibility holds
 
 **Precondition:** Use each of AutoHide, DodgeWindows, and SmartHide. In a
-two-output session also use Follow active screen with its existing mouse and
+two-output session also use Follow active display with its existing mouse and
 focus triggers.
 
 **Steps:**
@@ -251,10 +259,10 @@ toggle.
    enabled. Verify the dock remains visible in both
    states; do not accept a maximize-command echo as the result.
 3. Repeat on the top, left, and right edges using the real `Screen edge`
-   picker on the Layout & Position page. For top/left, compare the fixture frame's leading edge with the
+   picker on the Position page. For top/left, compare the fixture frame's leading edge with the
    output's leading edge; for bottom/right, compare its trailing edge.
 4. Repeat each edge with floating mode off and on. Change icon size on the
-   Icons page and the Floating margin on the Layout & Position page while
+   Size & Zoom page and the Floating margin on the Position page while
    reservation is enabled and verify the existing maximized frame updates to
    the current panel-bar thickness plus margin (SET-020). During each live
    update, observe the displayed dock edge animate while the native allocation
@@ -364,8 +372,16 @@ hidden past the panel.
   on it, then hides after the hide delay once the pointer leaves.
 - Step 4: with "Dock position" the outer screen edge leaves the dock hidden;
   the strip at the panel's inner edge reveals it.
-- Step 5: leaving the screen edge toward the dock grants at least 250 ms to
-  cross the panel, so a 0 ms hide delay does not hide the dock mid-way.
+- Step 5: on the path from the screen edge across the panel to the dock the dock
+  stays shown however slowly the pointer moves; leaving the path starts the hide
+  delay (at least 250 ms, so a 0 ms hide delay does not hide the dock mid-way).
+- This also holds along the perpendicular screen edge (reveal in a corner) and
+  when a panel resizes under the crossing pointer: once the pointer is off the
+  current path, the dock hides. It also hides when the dock gets shorter and the
+  path with it, unless the pointer reaches the dock.
+- A panel resizing while the show or hide delay runs does not cut it short. In
+  Dodge windows the dock still shows at once when the last overlapping window
+  goes away during either delay.
 - Visible panel-depth changes animate the displayed dock edge distance while
   the native allocation envelope remains sufficient; an open preview follows
   the displayed depth.
@@ -394,6 +410,16 @@ intermediate 8 px → 48 px motion, reversal to 8 px, surface containment
 while the native allocation envelope grows, envelope release after reversal,
 and final convergence on all four edges. It exercises the native dock bar,
 not a genuine Plasma panel, and does not cover preview movement.
+"KWin reports the pointer only when it enters or leaves an edge strip" counts
+the reports of the real script on two outputs and all four edges. "A new output
+geometry re-evaluates the resting pointer for the reveal" hands the watcher
+reports of a resized output; it does not resize one in KWin.
+`tests/integration/test_panel_watcher.cpp` (ctest `krema_panel_watcher_tests`)
+plays KWin on a private bus: reports from other processes and malformed ones
+change nothing, a restarted KWin is followed, and only KWin gets the rectangle
+across the panels. `[panel-margin][crossing]` leaves that path on all four edges.
+`[panel-margin][delays]` moves the dock and closes the last overlapping window
+during the delays.
 These automated stand-in cases do not cover genuine Plasma panel hide/reveal,
 48 px → 72 px → 48 px resizing, interrupted transitions, or preview
 movement. Dodge windows, step 5, and the fallback without KWin scripting
@@ -434,5 +460,56 @@ picker and samples the Settings frame, asserting `y < 140`.
 **Automated:** `tests/kwin/test_panel_margin.cpp` `[issue-135]`; the real
 Settings control is covered by
 `tests/appium/test_06_settings.py::test_set006_screen_edge_top_moves_dock_to_top`.
+
+---
+
+## TC VIS-012: An app demanding attention reveals the hidden dock
+
+**Precondition:** "Show the dock when an app calls" on, "Reveal duration" at 3 s
+(`AttentionRevealDuration=3`). A background app window and an active maximized
+window that hides the dock. Run in `Auto hide` and `Dodge windows`, on each
+screen edge.
+
+**Steps:**
+1. Let the background window demand attention (KWin `demandsAttention`).
+2. Wait for the reveal duration to pass without clearing the attention.
+3. Send a notification for a pinned or running app in the background.
+4. Move "Reveal duration" to the infinity stop ("Once I answer",
+   `AttentionRevealDuration=0`), demand attention again, wait, then activate
+   the window.
+5. Turn on Do Not Disturb and repeat step 1; turn it off again.
+6. While the dock is revealed, move the pointer onto it and away again, and
+   press the "Toggle Dock" shortcut.
+7. Toggle the attention of one window on and off every second.
+8. With two outputs and docks on all screens, repeat step 1.
+9. Turn the setting off and repeat step 1.
+
+**Expected:**
+- The dock slides in over the maximized window and the app's icon plays the
+  configured attention animation. The active window and keyboard focus never
+  change.
+- With a set time the dock hides after it, once, even if the attention stays
+  pending; several apps extend one reveal. With "Once I answer" it stays
+  until the last attention is cleared.
+- Do Not Disturb keeps the dock hidden; attention still pending when it ends
+  reveals the dock.
+- The dock stays while the pointer is on it. "Toggle Dock" hides it and
+  acknowledges the current attention.
+- Repeated attention keeps the dock shown instead of sliding it in and out.
+- Every dock that shows the task is revealed.
+- Unread messages from before Krema or the app started do not reveal the dock.
+- With the setting off (the default) the dock stays hidden.
+
+**Verification:** AT-SPI dock state, KWin active window, screenshots.
+**Automated:** `tests/appium/test_07_visibility.py::test_vis012_attention_reveals_the_hidden_dock_for_the_set_time`,
+`test_vis012_attention_holds_the_dock_until_cleared`, and
+`test_vis012_attention_leaves_the_dock_hidden_by_default` cover steps 1, 2, 4,
+and 9 on the bottom edge. `tests/unit/test_attention_reveal.cpp` covers the
+timing, notification, Do Not Disturb, dismissal, and repeat rules.
+`tests/integration/test_attention_tracker.cpp` (ctest `krema_launcher_entry_tests`)
+covers unread Slack and Ferdium messages from before Krema, the tray, or the app
+started, and tray items that answer late or not at all, and
+`tests/qml/tst_dockitem_indicators.qml` the animation held back by Do Not Disturb. The other
+edges, step 6, and step 8 are manual checks.
 
 ---
